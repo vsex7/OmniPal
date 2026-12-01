@@ -1,3 +1,4 @@
 module Quickshell.Io
 typeinfo io.qmltypes
+depends Quickshell
 depends QtQuick

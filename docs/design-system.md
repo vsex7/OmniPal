@@ -1,32 +1,23 @@
 # OmniPal design system (Omarchy style)
 
-Single source of truth: `plugins/shared/*.js|*.qml`, symlinked into each plugin as `../shared/<name>` (enforced by `scripts/check_consistency.py`; `install.sh` links `plugins/shared` itself so the relative links resolve at runtime).
-No QML file may contain a hex colour, a literal `Qt.rgba(<number>…)`, or `"monospace"` — enforced by `tests/test_design_tokens.py`.
+Single source of truth: `plugins/shared/{I18n.js,Icons.js,OmniCli.qml,OmniTheme.qml,OverlayWindow.qml,Safety.js,Takeovers.js,qmldir}`, copied into each `plugins/omni.*` directory as byte-identical regular files via `python3 scripts/check_consistency.py --sync-shared` (zero symlinks inside `plugins/omni.*`, matching `omarchy-plugin-validate`).
+No QML file may contain a hex colour, a literal `Qt.rgba(<number>…)`, `Qt.darker`/`Qt.lighter` (breaks light themes), or `"monospace"` — and translucent menu backgrounds must preserve `Commons.Color.menu.background` alpha — enforced by `tests/test_design_tokens.py`.
 
 ## Runtime theme
-Every root plugin (`id: root`) has a `FileView` that reads the current Omarchy theme palette:
+All 5 plugins (`omni.mode-indicator`, `omni.cheat-sheet`, `omni.settings`, `omni.snap-feedback`, `omni.overview`) consume Omarchy Shell's live theme tokens via `qs.Commons` (`Color.menu`, `Color.popups`, `Color.accent`, `Color.urgent`, `Style.*`, `Border.*`) and `qs.Ui` (`Panel`, `BarIconButton`, `KeyboardPanel`, `OverlayWindow`, `BorderSurface`, `Button`, `ToggleSwitch`, `TextField`, `ButtonGroup`), plus shared `OmniTheme.qml` and `OmniCli.qml`.
 
-1. `~/.local/state/omarchy/current/theme/colors.toml` (current omarchy, same path as omarchy `shell/Commons/Color.qml` and `bin/omarchy-theme-color`)
-2. `~/.config/omarchy/current/theme/colors.toml` (legacy, tried on load failure)
-
-The file is watched, so `omarchy-theme-set` re-skins OmniPal live. Missing keys fall back to tokyo-night
-(`themes/tokyo-night/colors.toml`). Host `qs.Commons` `Color.background/foreground/accent` override the palette when present.
-
-`root.theme` = `Tokens.build(Color, palette)` → semantic roles:
-`bg surface surfaceAlt sunken scrim shadow line lineStrong text textStrong textMuted accent onAccent selection selectionFill hoverFill chipFill chipBorder ok warn danger info special highlight`.
-`root.modeColors` = profile identity colours derived from the palette (windows=blue, mac=light_foreground, omarchy=green).
-Child components (`OverviewCard`, `BlackHole`) take a `theme` property.
+Every root plugin tracks live Omarchy palette updates natively through `qs.Commons` and reads optional UI language override from `$XDG_CONFIG_HOME/omnipal/language` (falling back to `Commons.I18n.language` when absent).
 
 ## Scales
 | token | values | Omarchy origin |
 |---|---|---|
-| `radius` | none/sm/md 0, chip 2 | hyprland `rounding = 0` |
-| `border` | hair 1, normal 2, focus 2 | hyprland `border_size = 2`, active border = accent |
-| `space` | 2 4 6 10 14 20 28 | |
-| `type` | 10 11 13 15 20 | |
-| `motion` | fast 90, normal 140, slow 200 ms | |
-| `font.mono` | JetBrainsMono Nerd Font | omarchy default font |
+| `radius` | `Style.cornerRadius` | hyprland `rounding` |
+| `border` | `Border.surfaceSpec(...)` / `Border.controlSpec(...)` | Omarchy Shell border tokens |
+| `space` | `Style.space(...)` / `Style.spacing.*` | Omarchy Shell spacing scale |
+| `type` | `Style.font.body` (>= 12px) / `Style.font.heading` / `Style.font.subtitle` | Omarchy `[font] base-size` |
+| `motion` | `OmniTheme.duration(90 / 140 / 200)` respecting `Style.reduceMotion` | Omarchy Shell motion preference |
+| `icons` | Monochrome Nerd Font glyphs in `Icons.js` | No emoji in UI |
 
 ## Patterns
-- Surfaces flat, no gradients; focused/selected = 2px accent border + `selectionFill`.
-- Key-cap chips: `chipFill` + 1px `chipBorder`, radius `chip`; held modifier → 2px accent.
+- Surfaces flat, using `BorderSurface` + `Style.normalFillFor` / `Style.selectedFillFor` and `Text.PlainText` for dynamic external strings.
+- Key-cap chips: `BorderSurface` with `Border.controlSpec`; held modifier highlights row and key cap with `root.accent`.

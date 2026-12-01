@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -10,14 +9,11 @@ import qs.Ui
 import "Model.js" as Model
 import "Safety.js" as Safety
 
-// OmniPal Overview - GTA V 战术武器轮盘多任务视界 (终极精细打磨版)
+// OmniPal Overview - GTA V 战术武器轮盘多任务视界
+// 架构铁律：窗口聚焦、关闭与移屏均经 omni-profile window CLI 交由 Engine 执行，插件自身不拼装 hyprctl dispatch/eval。
 Item {
   id: root
 
-  // ---- Theme ----------------------------------------------------------------
-  // Native first: qs.Commons Color/Style + qs.Ui widgets wherever Omarchy has one.
-  // `theme` (OmniTheme.qml) resolves the remaining custom-surface roles straight from
-  // qs.Commons; the colors.toml palette below only feeds the extended status hues.
   readonly property OmniTheme theme: OmniTheme {}
 
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
@@ -33,6 +29,8 @@ Item {
   property int monitorWidth: 2560
   property int monitorHeight: 1440
   property string searchQuery: ""
+
+  readonly property string cliPathEnv: (Quickshell.env("HOME") || "/root") + "/.local/bin:" + (Quickshell.env("PATH") || "/usr/local/bin:/usr/bin")
 
   // 拖拽至黑洞状态追踪
   property bool isDraggingCard: false
@@ -57,8 +55,8 @@ Item {
   // 当前画布上可见的窗口列表：仅限当前活动工作区真实窗口
   readonly property var visibleWindows: {
     if (!root.allClients || root.allClients.length === 0) return []
-    var curWsList = []
-    for (var i = 0; i < root.allClients.length; i++) {
+    const curWsList = []
+    for (let i = 0; i < root.allClients.length; i++) {
       if (root.allClients[i].workspaceId === root.activeWorkspaceId) {
         curWsList.push(root.allClients[i])
       }
@@ -69,12 +67,19 @@ Item {
   // 模糊搜索过滤
   readonly property var filteredWindows: Model.filterWindows(root.visibleWindows, root.searchQuery)
 
+  readonly property real surfaceWidth: panel && panel.width > 0 ? panel.width : root.monitorWidth
+  readonly property real surfaceHeight: panel && panel.height > 0 ? panel.height : root.monitorHeight
+
   // GTA V 经典武器轮盘极坐标几何排布
   readonly property var layoutWindows: Model.calculateGtaWheelLayout(
     root.filteredWindows,
-    panel ? panel.width : 2560,
-    panel ? panel.height : 1440
+    root.surfaceWidth,
+    root.surfaceHeight
   )
+
+  readonly property var wheelRadii: Model.computeWheelRadii(root.surfaceWidth, root.surfaceHeight)
+  readonly property real wheelInnerR: (root.layoutWindows && root.layoutWindows.length > 0 && root.layoutWindows[0].rInner) ? root.layoutWindows[0].rInner : root.wheelRadii.rInner
+  readonly property real wheelOuterR: (root.layoutWindows && root.layoutWindows.length > 0 && root.layoutWindows[0].rOuter) ? root.layoutWindows[0].rOuter : root.wheelRadii.rOuter
 
   readonly property var currentSelectedWin: (root.layoutWindows && root.selectedIndex >= 0 && root.selectedIndex < root.layoutWindows.length) ? root.layoutWindows[root.selectedIndex] : null
 
@@ -96,8 +101,8 @@ Item {
       id: outCollector
       waitForEnd: true
       onStreamFinished: function() {
-        var str = outCollector.text ? outCollector.text : ""
-        var parsed = Model.parseFetchOutput(str)
+        const str = outCollector.text ? outCollector.text : ""
+        const parsed = Model.parseFetchOutput(str)
         root.allClients = parsed.clients || []
         root.activeAddress = parsed.activeAddress || ""
         root.activeWorkspaceId = parsed.activeWorkspaceId || 1
@@ -158,17 +163,17 @@ Item {
     }
   }
 
+  function cleanHexAddress(address) {
+    let s = String(address || "").trim()
+    if (s.indexOf("address:") === 0) s = s.slice(8)
+    return /^0x[0-9a-fA-F]+$/.test(s) ? s : ""
+  }
+
   function focusWindow(address) {
-    // Dismiss first: while the overlay holds exclusive keyboard focus Hyprland
-    // ignores/undoes focus changes. Then focus + raise once the layer is gone
-    // (floating windows don't rise on focus by themselves).
+    const addr = root.cleanHexAddress(address)
     root.dismiss()
-    if (!address) return
-    var addrStr = (address.indexOf("address:") === 0) ? address : ("address:" + address)
-    var focusCmd = "hl.dsp.focus({ window = \"" + addrStr + "\" })"
-    Quickshell.execDetached(["sh", "-c",
-      "sleep 0.15; hyprctl dispatch \"$1\"; hyprctl dispatch 'hl.dsp.window.bring_to_top()'",
-      "omni-focus", focusCmd])
+    if (!addr) return
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "omni-profile", "window", "focus", "--", addr])
   }
 
   // ---- close confirmation: no undo, so arm first, close on second press within Safety.CONFIRM_MS
@@ -197,23 +202,17 @@ Item {
   }
 
   function closeWindow(address) {
-    if (!address) return
-    var addrStr = (address.indexOf("address:") === 0) ? address : ("address:" + address)
-    var luaCmd = "hl.dsp.window.close({ window = \"" + addrStr + "\" })"
-    Quickshell.execDetached(["hyprctl", "dispatch", luaCmd])
-    Quickshell.execDetached(["hyprctl", "dispatch", "closewindow", addrStr])
+    const addr = root.cleanHexAddress(address)
+    if (!addr) return
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "omni-profile", "window", "close", "--", addr])
     refreshTimer.restart()
   }
 
   function moveWindowToWorkspace(address, targetWs) {
-    if (!address) return
-    var addrStr = (address.indexOf("address:") === 0) ? address : ("address:" + address)
-    var wsStr = String(targetWs)
-    var dspCmd = "hl.dsp.window.move({ window = \"" + addrStr + "\", workspace = \"" + wsStr + "\", silent = true })"
-    var evalCmd = "return hl.dispatch(hl.dsp.window.move({ window = \"" + addrStr + "\", workspace = \"" + wsStr + "\", silent = true }))"
-    Quickshell.execDetached(["hyprctl", "dispatch", dspCmd])
-    Quickshell.execDetached(["hyprctl", "eval", evalCmd])
-    Quickshell.execDetached(["hyprctl", "dispatch", "movetoworkspacesilent", wsStr + "," + addrStr])
+    const addr = root.cleanHexAddress(address)
+    const wsId = parseInt(targetWs, 10)
+    if (!addr || isNaN(wsId) || wsId <= 0) return
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "omni-profile", "window", "move", "--", addr, String(wsId)])
 
     if (portalHole) {
       portalHole.triggerAbsorption()
@@ -240,14 +239,13 @@ Item {
     function refresh(): void { root.refresh() }
   }
 
-  // Native qs.Ui OverlayWindow: focused-monitor fullscreen layer, Overlay layer,
-  // exclusive keyboard focus while shown, scale-safe first frame.
+  // Native qs.Ui OverlayWindow: focused-monitor fullscreen layer, Overlay layer, exclusive focus
   OverlayWindow {
     id: panel
     shown: root.opened
     WlrLayershell.namespace: "omni-overview"
 
-    // 背景：GTA 5 经典子弹时间慢动作电影暗角与景深晕映
+    // 背景
     Rectangle {
       id: backdrop
       anchors.fill: parent
@@ -278,15 +276,17 @@ Item {
           isPressedDown = true
           root.isDraggingCard = false
 
-          var cx = width / 2
-          var cy = height / 2
-          var dx = mouse.x - cx
-          var dy = mouse.y - cy
-          var dist = Math.sqrt(dx * dx + dy * dy)
+          const cx = width / 2
+          const cy = height / 2
+          const dx = mouse.x - cx
+          const dy = mouse.y - cy
+          const dist = Math.sqrt(dx * dx + dy * dy)
+          const outerHit = root.wheelOuterR + 60
+          const innerDead = Math.min(75, root.wheelInnerR * 0.45)
 
-          if (dist <= 500 && root.layoutWindows.length > 0) {
-            var angle = Math.atan2(dy, dx)
-            var clickedIdx = (dist > 75) ? Model.getWedgeIndexFromAngle(angle, root.layoutWindows.length) : root.selectedIndex
+          if (dist <= outerHit && root.layoutWindows.length > 0) {
+            const angle = Math.atan2(dy, dx)
+            const clickedIdx = (dist > innerDead) ? Model.getWedgeIndexFromAngle(angle, root.layoutWindows.length) : root.selectedIndex
             if (clickedIdx >= 0 && clickedIdx < root.layoutWindows.length) {
               pressSlotIdx = clickedIdx
               root.selectedIndex = clickedIdx
@@ -299,16 +299,16 @@ Item {
         }
 
         onPositionChanged: function(mouse) {
-          var cx = width / 2
-          var cy = height / 2
+          const cx = width / 2
+          const cy = height / 2
 
           // 1. 如果按下并发生位移（> 6px），并且按在有效窗口上，触发向黑洞拖拽
           if (isPressedDown && pressSlotIdx >= 0 && pressSlotIdx < root.layoutWindows.length) {
-            var dxP = mouse.x - pressX
-            var dyP = mouse.y - pressY
+            const dxP = mouse.x - pressX
+            const dyP = mouse.y - pressY
             if (!root.isDraggingCard && (Math.abs(dxP) > 6 || Math.abs(dyP) > 6)) {
               root.isDraggingCard = true
-              var targetWin = root.layoutWindows[pressSlotIdx]
+              const targetWin = root.layoutWindows[pressSlotIdx]
               root.draggedAddress = targetWin.address
               root.draggedSlotData = targetWin
               if (portalHole) portalHole.isDraggingAny = true
@@ -320,20 +320,22 @@ Item {
             root.dragGlobalX = mouse.x
             root.dragGlobalY = mouse.y
             if (portalHole) {
-              var holePt = portalHole.mapFromItem(backdrop, mouse.x, mouse.y)
+              const holePt = portalHole.mapFromItem(backdrop, mouse.x, mouse.y)
               portalHole.isDragOver = portalHole.checkContains(holePt)
             }
             return
           }
 
-          // 3. 悬浮未按下时的推选手势 (GTA 5 武器推选感)
-          var dx = mouse.x - cx
-          var dy = mouse.y - cy
-          var dist = Math.sqrt(dx * dx + dy * dy)
+          // 3. 悬浮未按下时的推选手势
+          const dx = mouse.x - cx
+          const dy = mouse.y - cy
+          const dist = Math.sqrt(dx * dx + dy * dy)
+          const outerHit = root.wheelOuterR + 60
+          const innerDead = Math.min(75, root.wheelInnerR * 0.45)
 
-          if (dist >= 75 && dist <= 500 && root.layoutWindows.length > 0) {
-            var angle = Math.atan2(dy, dx)
-            var targetIdx = Model.getWedgeIndexFromAngle(angle, root.layoutWindows.length)
+          if (dist >= innerDead && dist <= outerHit && root.layoutWindows.length > 0) {
+            const angle = Math.atan2(dy, dx)
+            const targetIdx = Model.getWedgeIndexFromAngle(angle, root.layoutWindows.length)
             if (targetIdx >= 0 && targetIdx < root.layoutWindows.length) {
               if (targetIdx !== root.selectedIndex) {
                 root.selectedIndex = targetIdx
@@ -343,16 +345,16 @@ Item {
         }
 
         onReleased: function(mouse) {
-          var wasDragging = root.isDraggingCard
-          var hadPressSlot = (pressSlotIdx >= 0 && pressSlotIdx < root.layoutWindows.length)
-          var slotWin = hadPressSlot ? root.layoutWindows[pressSlotIdx] : null
+          const wasDragging = root.isDraggingCard
+          const hadPressSlot = (pressSlotIdx >= 0 && pressSlotIdx < root.layoutWindows.length)
+          const slotWin = hadPressSlot ? root.layoutWindows[pressSlotIdx] : null
 
           isPressedDown = false
           pressSlotIdx = -1
 
           // 如果是在拖拽状态下松手
           if (wasDragging) {
-            var holePt = portalHole ? portalHole.mapFromItem(backdrop, mouse.x, mouse.y) : null
+            const holePt = portalHole ? portalHole.mapFromItem(backdrop, mouse.x, mouse.y) : null
             if (portalHole && holePt && portalHole.checkContains(holePt)) {
               root.moveWindowToWorkspace(root.draggedAddress, root.targetTransferWorkspaceId)
             }
@@ -367,14 +369,14 @@ Item {
           }
 
           // 如果未拖拽（轻点/单击），执行聚焦
-          var cx = width / 2
-          var cy = height / 2
-          var dx = mouse.x - cx
-          var dy = mouse.y - cy
-          var dist = Math.sqrt(dx * dx + dy * dy)
+          const cx = width / 2
+          const cy = height / 2
+          const dx = mouse.x - cx
+          const dy = mouse.y - cy
+          const dist = Math.sqrt(dx * dx + dy * dy)
 
-          if (dist <= 500 && root.layoutWindows.length > 0) {
-            var chosenWin = slotWin ? slotWin : root.layoutWindows[root.selectedIndex]
+          if (dist <= root.wheelOuterR + 60 && root.layoutWindows.length > 0) {
+            const chosenWin = slotWin ? slotWin : root.layoutWindows[root.selectedIndex]
             if (chosenWin && chosenWin.address) {
               root.focusWindow(chosenWin.address)
               return
@@ -407,13 +409,13 @@ Item {
             return
           }
 
-          var total = root.layoutWindows.length
+          const total = root.layoutWindows.length
 
-          var alt = (event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.ControlModifier)
+          const alt = (event.modifiers & Qt.AltModifier) && !(event.modifiers & Qt.ControlModifier)
 
           // 槽位直达 Alt+1-9（与控制中心 1-9 统一；纯数字键进入搜索）
           if (alt && event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
-            var targetIdx = event.key - Qt.Key_1
+            const targetIdx = event.key - Qt.Key_1
             event.accepted = true
             if (targetIdx < total && root.layoutWindows[targetIdx]) {
               root.focusWindow(root.layoutWindows[targetIdx].address)
@@ -467,7 +469,7 @@ Item {
             return
           }
 
-          // 退格：仅删除搜索字符（不再关闭窗口）
+          // 退格：仅删除搜索字符
           if (event.key === Qt.Key_Backspace) {
             event.accepted = true
             if (root.searchQuery.length > 0) {
@@ -477,13 +479,14 @@ Item {
             return
           }
 
-          // 其他 Alt 组合不进入搜索
-          if (alt) return
+          // 排除 Ctrl / Meta / Alt 修饰组合键
+          if (event.modifiers & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)) return
 
-          // 实时打字搜索
-          if (event.text && event.text.length === 1 && !event.isAutoRepeat) {
-            var ch = event.text
-            if (ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) <= 126) {
+          // 实时打字搜索（支持 ASCII 与中文等 Unicode 字符，过滤控制字符）
+          if (event.text && event.text.length > 0 && !event.isAutoRepeat) {
+            const ch = event.text
+            const code = ch.charCodeAt(0)
+            if (code >= 32 && code !== 127 && !(code >= 0x80 && code <= 0x9F)) {
               event.accepted = true
               root.searchQuery += ch
               root.selectedIndex = 0
@@ -494,68 +497,64 @@ Item {
       }
 
       // ==========================================
-      // 1. GTA 5 武器圆环轮盘本体 (Canvas 硬件加速渲染)
+      // 1. GTA 5 武器圆环轮盘本体 (Canvas)
       // ==========================================
       Canvas {
         id: gtaCanvas
         anchors.fill: parent
 
         onPaint: {
-          var ctx = getContext("2d")
-          var w = width
-          var h = height
-          var cx = w / 2
-          var cy = h / 2
+          const ctx = getContext("2d")
+          const w = width
+          const h = height
+          const cx = w / 2
+          const cy = h / 2
 
           ctx.clearRect(0, 0, w, h)
 
-          var wins = root.layoutWindows || []
-          var total = wins.length
+          const wins = root.layoutWindows || []
+          const total = wins.length
+          const trackOuter = root.wheelOuterR + 35
+          const trackInner = Math.max(110, root.wheelInnerR - 25)
 
           // 1.1 绘制全底盘暗色战术深轨环
           ctx.beginPath()
-          ctx.arc(cx, cy, 475, 0, 2 * Math.PI)
-          ctx.arc(cx, cy, 195, 0, 2 * Math.PI, true)
+          ctx.arc(cx, cy, trackOuter, 0, 2 * Math.PI)
+          ctx.arc(cx, cy, trackInner, 0, 2 * Math.PI, true)
           ctx.fillStyle = root.theme.scrim
           ctx.fill()
 
           // 1.2 绘制每个真实活动窗口扇区
-          for (var i = 0; i < total; i++) {
-            var item = wins[i]
-            var isSel = (i === root.selectedIndex)
-            var rIn = item.rInner || 215
-            var rOut = isSel ? (item.rOuterHover || 480) : (item.rOuter || 450)
+          for (let i = 0; i < total; i++) {
+            const item = wins[i]
+            const isSel = (i === root.selectedIndex)
+            const rIn = item.rInner || root.wheelInnerR
+            const rOut = isSel ? (item.rOuterHover || (root.wheelOuterR + 30)) : (item.rOuter || root.wheelOuterR)
 
-            // 扇区几何路径
             ctx.beginPath()
             ctx.arc(cx, cy, rOut, item.startAngle, item.endAngle, false)
             ctx.arc(cx, cy, rIn, item.endAngle, item.startAngle, true)
             ctx.closePath()
 
             if (isSel) {
-              // 选中态：GTA 5 标志性战术亮橙高能渐变填充
-                            ctx.fillStyle = root.theme.selectedFill
+              ctx.fillStyle = root.theme.selectedFill
               ctx.fill()
 
-              // Omarchy 选中态：2px accent 描边，无外发光
               ctx.lineWidth = Math.max(1, Style.space(2))
               ctx.strokeStyle = root.theme.accent
               ctx.stroke()
 
-              // 扇区两端高光刻度线 (GTA 武器槽位精密咬合锁扣)
-              var midA = item.midAngle
+              const midA = item.midAngle
               ctx.lineWidth = 3
               ctx.strokeStyle = root.theme.accent
-              var notchR1 = rIn + 10
-              var notchR2 = rIn + 26
+              const notchR1 = rIn + 10
+              const notchR2 = rIn + 26
               ctx.beginPath()
               ctx.moveTo(cx + notchR1 * Math.cos(midA), cy + notchR1 * Math.sin(midA))
               ctx.lineTo(cx + notchR2 * Math.cos(midA), cy + notchR2 * Math.sin(midA))
               ctx.stroke()
-
             } else {
-              // 普通活动窗口槽位：深灰黑哑光硬质机甲表面
-                            ctx.fillStyle = root.theme.popupBg
+              ctx.fillStyle = root.theme.popupBg
               ctx.fill()
 
               ctx.lineWidth = Math.max(1, Style.normalBorderWidth)
@@ -564,16 +563,16 @@ Item {
             }
           }
 
-          // 1.3 绘制外圈 GTA 5 战术准星圆点与刻度 (Crosshair Reticles)
+          // 1.3 绘制外圈刻度准星
           if (total > 0) {
             ctx.strokeStyle = root.theme.lineStrong
             ctx.lineWidth = 1.2
-            var reticleR = 490
-            var angles = [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2]
-            for (var k = 0; k < angles.length; k++) {
-              var a = angles[k]
-              var rx = cx + reticleR * Math.cos(a)
-              var ry = cy + reticleR * Math.sin(a)
+            const reticleR = root.wheelOuterR + 45
+            const angles = [0, Math.PI / 2, Math.PI, 3 * Math.PI / 2]
+            for (let k = 0; k < angles.length; k++) {
+              const a = angles[k]
+              const rx = cx + reticleR * Math.cos(a)
+              const ry = cy + reticleR * Math.sin(a)
               ctx.beginPath()
               ctx.arc(rx, ry, 4, 0, 2 * Math.PI)
               ctx.stroke()
@@ -587,32 +586,29 @@ Item {
       }
 
       // ==========================================
-      // 2. GTA 5 中心英雄核心与状态属性面板 (Center Hero HUD)
+      // 2. 中心英雄核心与状态属性面板 (Center Hero HUD)
       // ==========================================
       Item {
         id: centerHeroHub
         anchors.centerIn: parent
-        width: 370
-        height: 370
+        readonly property int hubSize: Math.min(370, Math.max(220, Math.round(root.wheelInnerR * 1.72)))
+        width: hubSize
+        height: hubSize
 
-        // 中心深黑大圆盘底座 (带多层倒角金属轮廓)
         BorderSurface {
           anchors.fill: parent
           radius: Style.cornerRadius
           color: root.theme.bg
-          // [menu] surface border when a window is picked, normal control border otherwise.
           borderSpec: root.currentSelectedWin
             ? Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
             : Border.controlSpec("normal", root.theme.text, root.theme.accent)
 
-
-          // 核心内容排版
           Column {
             anchors.centerIn: parent
-            width: parent.width - 56
+            width: parent.width - Style.space(48)
             spacing: 8
 
-            // 顶部横条：ACTIVE WINDOW: [APP_NAME]
+            // 顶部横条
             BorderSurface {
               height: Math.max(Style.space(24), Style.font.body + Style.spacing.controlPaddingY * 2)
               width: parent.width
@@ -622,7 +618,10 @@ Item {
 
               Text {
                 anchors.centerIn: parent
-                text: root.currentSelectedWin ? String(root.currentSelectedWin.activeName) : "no window"
+                textFormat: Text.PlainText
+                text: root.searchQuery !== ""
+                  ? ("/ " + root.searchQuery)
+                  : (root.currentSelectedWin ? String(root.currentSelectedWin.activeName) : "no window")
                 color: root.currentSelectedWin ? root.theme.accent : root.theme.textMuted
                 font.pixelSize: Style.font.body
                 font.family: Style.font.family
@@ -632,7 +631,7 @@ Item {
               }
             }
 
-            // 当前窗口大图标 (带环境光晕)
+            // 当前窗口大图标
             Item {
               width: 56
               height: 56
@@ -657,6 +656,7 @@ Item {
 
             // 真实窗口标题
             Text {
+              textFormat: Text.PlainText
               text: (root.currentSelectedWin && (root.currentSelectedWin.title || root.currentSelectedWin.appName)) ? String(root.currentSelectedWin.title || root.currentSelectedWin.appName) : "no window selected"
               color: root.theme.textStrong
               font.pixelSize: Style.font.body
@@ -669,7 +669,7 @@ Item {
               lineHeight: 1.15
             }
 
-            // Terse key/value lines (lowercase, muted labels, single colour).
+            // 关键字段
             Column {
               width: parent.width
               spacing: Style.spacing.xs
@@ -684,11 +684,10 @@ Item {
                   id: statLine
                   required property var modelData
                   spacing: Style.spacing.lg
-                  Text { text: statLine.modelData.k; width: Style.space(64); color: root.theme.textMuted; font.pixelSize: Style.font.body; font.family: Style.font.family }
-                  Text { text: statLine.modelData.v; color: root.theme.text; font.pixelSize: Style.font.body; font.family: Style.font.family }
+                  Text { textFormat: Text.PlainText; text: statLine.modelData.k; width: Style.space(64); color: root.theme.textMuted; font.pixelSize: Style.font.body; font.family: Style.font.family }
+                  Text { textFormat: Text.PlainText; text: statLine.modelData.v; color: root.theme.text; font.pixelSize: Style.font.body; font.family: Style.font.family }
                 }
               }
-            }
             }
           }
         }
@@ -724,7 +723,7 @@ Item {
         theme: root.theme
         visible: root.opened && backdrop.opacity > 0.05
         anchors.right: parent.right
-        anchors.rightMargin: Math.max(70, (parent.width - 1020) / 4)
+        anchors.rightMargin: Math.max(Style.space(24), (parent.width - (root.wheelOuterR * 2 + portalHole.width + Style.space(60))) / 2)
         anchors.verticalCenter: parent.verticalCenter
         targetWorkspaceId: root.targetTransferWorkspaceId
         isDraggingAny: root.isDraggingCard
@@ -765,6 +764,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             spacing: 2
             Text {
+              textFormat: Text.PlainText
               text: root.draggedSlotData ? String(root.draggedSlotData.appName || "") : ""
               color: root.theme.textStrong
               font.pixelSize: Style.font.body
@@ -773,6 +773,7 @@ Item {
               width: 85
             }
             Text {
+              textFormat: Text.PlainText
               text: portalHole.isDragOver ? "release to move" : "dragging"
               color: portalHole.isDragOver ? root.theme.accent : root.theme.textMuted
               font.pixelSize: Style.font.body
@@ -785,7 +786,6 @@ Item {
       // ==========================================
       // 6. 底部操作提示
       // ==========================================
-      // Hint strip = [menu] surface card, same chrome as the overlay cards.
       BorderSurface {
         id: gtaFooter
         anchors.bottom: parent.bottom
@@ -794,17 +794,18 @@ Item {
         padding: Style.spacing.controlPaddingY
         leftPadding: Style.spacing.popupPadding
         rightPadding: Style.spacing.popupPadding
-        width: footerRow.implicitWidth + contentLeftInset + contentRightInset
+        width: Math.min(parent.width - Style.space(32), footerRow.implicitWidth + contentLeftInset + contentRightInset)
         height: footerRow.implicitHeight + contentTopInset + contentBottomInset
         radius: Style.cornerRadius
         color: root.theme.bg
         borderSpec: Border.surfaceSpec("menu", "border", Commons.Color.menu.border, Math.max(1, Style.space(2)))
 
-        // Single muted caption line, one colour (designer gap list).
         Text {
           id: footerRow
           anchors.centerIn: parent
+          width: Math.min(implicitWidth, parent.width - gtaFooter.contentLeftInset - gtaFooter.contentRightInset)
           textFormat: Text.PlainText
+          elide: Text.ElideRight
           text: root.closeArmedAddress !== ""
             ? (Safety.CLOSE_AGAIN_TEXT + " · esc 取消")
             : ("type to search · arrows select · enter focus · alt+1-9 jump · alt+m move to workspace " + root.targetTransferWorkspaceId + " · del close · esc exit")
@@ -815,3 +816,4 @@ Item {
       }
     }
   }
+}

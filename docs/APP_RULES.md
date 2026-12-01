@@ -15,7 +15,7 @@ omni-profile rules list
 omni-profile rules test code
 ```
 
-也可以在设置中心（Super+,）的“🧩 应用规则”页里点“填入当前应用”来添加。
+也可以在设置中心（`Super+Alt+I`）的“规则”页里点“填入当前应用”来添加。
 
 ## 规则怎么匹配
 
@@ -45,6 +45,8 @@ omni-profile rules test code
 | `rules add --current <模式>` | 倒数 3 秒后用焦点窗口添加，`--delay 0` 跳过倒数 |
 | `rules test --current` | 查看当前应用会命中哪条规则 |
 | `rules remove <类名>` | 删除规则 |
-| `rules enable/disable <类名>` | 启用或停用某条规则 |
-| `rules default <模式>` | 固定基准模式 |
+| `rules toggle <类名>` | 启用或停用某一条规则 |
+| `rules enable` / `rules disable` | 启用或停用按应用自动切换总开关 |
+| `rules default <模式>` | 固定基准模式（`none` 表示回到手动选择的模式） |
+| `rules export` / `rules import <文件>` | 导出或导入应用规则 |
 | `rules test <类名>` | 查看会命中哪条规则 |

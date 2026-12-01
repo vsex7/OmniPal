@@ -6,49 +6,104 @@ Direct controller for OmniPal runtime engine.
 
 import argparse
 import json
-import sys
 import os
+import re
+import stat
+import sys
+import unicodedata
 from pathlib import Path
 
 # Add project root to sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from engine.engine import OmniPalEngine, run_daemon, LUA_DISPATCHERS, validate_app_rule_pattern
+from engine.engine import (
+    LUA_DISPATCHERS,
+    OmniPalEngine,
+    VERSION,
+    atomic_write_json,
+    engine_lock,
+    run_daemon,
+    validate_app_rule_pattern,
+)
+from engine.omnipal.dock import dock_visibility
 
 # Untrusted import files (profile JSON / app rules) are capped to stay well
 # above any legitimate size while blocking memory-exhaustion via huge inputs.
 MAX_IMPORT_BYTES = 1024 * 1024
 
-def _read_import_text(source: str, what: str) -> str:
-    """Reads an import payload from a file path or stdin ('-'), with a size cap."""
-    if source == "-":
-        chunks, total = [], 0
-        # Read bytes, not str: len() on a decoded str counts characters, which
-        # lets multi-byte payloads (e.g. 400k CJK chars ~= 1.2MB) pass a byte cap.
-        while True:
-            chunk = sys.stdin.buffer.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_IMPORT_BYTES:
-                print(f"❌ {what}超过 {MAX_IMPORT_BYTES // 1024}KB 上限", file=sys.stderr)
-                sys.exit(1)
-            chunks.append(chunk)
-        try:
-            return b"".join(chunks).decode("utf-8")
-        except UnicodeDecodeError as e:
-            print(f"❌ {what}不是有效的 UTF-8 编码: {e}", file=sys.stderr)
-            sys.exit(1)
-    p = Path(source).expanduser()
-    try:
-        if p.stat().st_size > MAX_IMPORT_BYTES:
+
+def _read_stream_capped(stream, what: str) -> str:
+    """Streams bytes in 64KiB chunks up to MAX_IMPORT_BYTES and decodes UTF-8."""
+    chunks, total = [], 0
+    # Read bytes, not str: len() on a decoded str counts characters, which
+    # lets multi-byte payloads (e.g. 400k CJK chars ~= 1.2MB) pass a byte cap.
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_IMPORT_BYTES:
             print(f"❌ {what}超过 {MAX_IMPORT_BYTES // 1024}KB 上限", file=sys.stderr)
             sys.exit(1)
+        chunks.append(chunk)
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as e:
+        print(f"❌ {what}不是有效的 UTF-8 编码: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _read_import_text(source: str, what: str) -> str:
+    """Reads an import payload from a file path, FIFO, or stdin ('-'), with a byte cap."""
+    if source == "-":
+        return _read_stream_capped(sys.stdin.buffer, what)
+    p = Path(source).expanduser()
+    try:
+        st = p.stat()
+        if stat.S_ISREG(st.st_mode) and st.st_size > MAX_IMPORT_BYTES:
+            print(f"❌ {what}超过 {MAX_IMPORT_BYTES // 1024}KB 上限", file=sys.stderr)
+            sys.exit(1)
+        with open(p, "rb") as f:
+            return _read_stream_capped(f, what)
     except OSError as e:
         print(f"❌ 读取失败: {e}", file=sys.stderr)
         sys.exit(1)
-    return p.read_text(encoding="utf-8")
+
+
+def _sanitize_terminal_text(text) -> str:
+    """Escapes C0/C1 control characters (including ESC/ANSI) before terminal output."""
+    out = []
+    for ch in str(text or ""):
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+def _display_width(text) -> int:
+    """Computes terminal display width accounting for CJK wide/fullwidth and zero-width chars."""
+    width = 0
+    for ch in str(text or ""):
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        width += 2 if eaw in ("F", "W") else 1
+    return width
+
+
+def _pad_display(text, target_width: int) -> str:
+    """Right-pads text with spaces to reach target_width in terminal columns."""
+    s = str(text or "")
+    return s + (" " * max(0, target_width - _display_width(s)))
+
 
 def cmd_status(engine: OmniPalEngine, args):
     state = engine.get_state()
@@ -66,6 +121,29 @@ def cmd_status(engine: OmniPalEngine, args):
         pol = state.get('window_policy', 'follow-profile')
         over = "（已覆盖）" if pol != "follow-profile" else ""
         print(f"  窗口策略: {WINDOW_POLICY_NAMES.get(pol, pol)}{over}（生效: {WINDOW_MODE_NAMES.get(wm, wm)}）")
+        fsize = state.get("floating_size", "native")
+        if wm == "floating" or fsize != "native":
+            print(f"  浮动窗口比例: {FLOATING_SIZE_NAMES.get(fsize, fsize)}")
+        pers = engine.get_persistence_status()
+        if state.get("compositor_connected"):
+            try:
+                tb_on = engine.get_titlebars_status()
+                tb_str = "开启" if tb_on else "关闭"
+            except Exception:
+                tb_str = "未知"
+        else:
+            persisted_tb = pers.get("titlebars") if pers.get("enabled") and isinstance(pers.get("titlebars"), bool) else None
+            tb_str = (
+                "开启（持久化配置）" if persisted_tb is True
+                else ("关闭（持久化配置）" if persisted_tb is False else "跟随系统/未指定")
+            )
+        print(f"  窗口标题栏: {tb_str}")
+        if pers.get("enabled"):
+            p_mode = pers.get("profile")
+            p_label = engine.mode_display_name(p_mode) if p_mode else "跟随当前"
+            print(f"  配置持久化: 已启用（{p_label}）")
+        else:
+            print("  配置持久化: 已禁用")
         print(f"  Compositor: {'已连通' if state.get('compositor_connected') else '未连通'}")
         print(f"  引擎状态: {state.get('status', 'idle')}")
         if "updated_at" in state:
@@ -74,6 +152,43 @@ def cmd_status(engine: OmniPalEngine, args):
 WINDOW_MODE_NAMES = {"tiled": "平铺", "scrolling": "滚动", "floating": "浮动"}
 WINDOW_POLICY_NAMES = {"follow-profile": "跟随模式", "tiled": "平铺", "scrolling": "滚动", "floating": "浮动"}
 WINDOW_POLICY_CHOICES = ["follow-profile", "tiled", "scrolling", "floating"]
+FLOATING_SIZE_CHOICES = ["native", "golden", "silver", "area-golden"]
+FLOATING_SIZE_NAMES = {
+    "native": "原生默认 (64%×68%)",
+    "golden": "边长黄金比 (0.618×0.70)",
+    "silver": "白银甜点比 (0.70×0.78)",
+    "area-golden": "面积黄金比 (0.75×0.82)",
+}
+
+
+def cmd_floating_size(engine: OmniPalEngine, args):
+    """floating-size：查看或设置浮动窗口比例。"""
+    as_json = getattr(args, "json", False)
+    if getattr(args, "floating_size_action", None) == "set":
+        preset = args.preset
+        if not engine.set_floating_size(preset, source="cli:floating-size set"):
+            print(f"❌ 设置浮动窗口比例失败: {preset}", file=sys.stderr)
+            sys.exit(1)
+        state = engine.get_state()
+        cur = state.get("floating_size", "native")
+        if as_json:
+            print(json.dumps({
+                "success": True,
+                "floating_size": cur,
+                "effective_window_mode": state.get("effective_window_mode", "tiled"),
+            }, indent=2, ensure_ascii=False))
+        else:
+            print(f"✅ 浮动窗口比例已更新为: {FLOATING_SIZE_NAMES.get(cur, cur)}")
+        return
+
+    cur = engine.get_floating_size()
+    if as_json:
+        print(json.dumps({
+            "floating_size": cur,
+            "presets": FLOATING_SIZE_CHOICES,
+        }, indent=2, ensure_ascii=False))
+    else:
+        print(f"📐 OmniPal 浮动窗口比例: {FLOATING_SIZE_NAMES.get(cur, cur)}")
 
 
 def cmd_window_policy(engine: OmniPalEngine, args):
@@ -126,6 +241,9 @@ def cmd_window_policy(engine: OmniPalEngine, args):
 def cmd_switch(engine: OmniPalEngine, args):
     mode = args.mode.lower().strip()
     try:
+        if mode not in engine.profiles:
+            valid_modes = ", ".join(sorted(engine.profiles.keys()))
+            raise ValueError(f"Unknown mode '{mode}'. Available modes: {valid_modes}")
         # Manual switch: cancels any app-rule auto-return; this mode becomes the new base.
         prev_auto = engine.cancel_auto()
         success = engine.switch_mode(mode)
@@ -142,6 +260,8 @@ def cmd_switch(engine: OmniPalEngine, args):
 
 def cmd_cycle(engine: OmniPalEngine, args):
     try:
+        if not engine.profiles:
+            raise ValueError("No profiles available to cycle")
         reverse = getattr(args, "reverse", False)
         prev_auto = engine.cancel_auto()
         next_mode = engine.cycle_mode(reverse=reverse)
@@ -160,6 +280,16 @@ def cmd_restore(engine: OmniPalEngine, args):
         print("ℹ️ systemd stop: the daemon restores keybindings on SIGTERM; skipping duplicate restore")
         return
     try:
+        if getattr(args, "teardown", False):
+            teardown_fn = getattr(engine, "teardown", None)
+            success = teardown_fn() if callable(teardown_fn) else engine.restore(sync_persistence=False)
+            if success:
+                print("✅ 已彻底清除 OmniPal 绑定并恢复系统原始状态（Teardown 完成）")
+            else:
+                print("❌ Teardown 恢复时发生错误", file=sys.stderr)
+                sys.exit(1)
+            return
+
         prev_auto = engine.cancel_auto()
         success = engine.restore()
         if success:
@@ -172,6 +302,49 @@ def cmd_restore(engine: OmniPalEngine, args):
         print(f"❌ 恢复失败: {e}", file=sys.stderr)
         sys.exit(1)
 
+def _print_cheatsheet_bundle_table(bundle: dict):
+    """Renders a CJK-aligned 4-column comparison matrix (Action | Windows | macOS | Omarchy)."""
+    modes = bundle.get("modes", {})
+    mode_cols = [("windows", "Windows"), ("mac", "macOS"), ("omarchy", "Omarchy")]
+    rows = []
+    by_key = {}
+    for mid, _ in mode_cols:
+        for item in modes.get(mid, []):
+            act = str(item.get("action") or "")
+            name = str(item.get("name") or act)
+            mk = (act, name) if (not act or act == "forward_shortcut") else (act, "")
+            rec = by_key.get(mk)
+            if rec is None:
+                rec = {"name": name, "windows": "—", "mac": "—", "omarchy": "—"}
+                by_key[mk] = rec
+                rows.append(rec)
+            if item.get("key"):
+                rec[mid] = str(item["key"])
+
+    status = bundle.get("status", {})
+    active = status.get("mode", "omarchy")
+    print(f"=== OmniPal 跨模式快捷键对照表 [当前: {status.get('name', active)} ({active})] ===")
+    c_name = max([_display_width("功能名称")] + [_display_width(r["name"]) for r in rows]) + 3
+    c_win = max([_display_width("Windows")] + [_display_width(r["windows"]) for r in rows]) + 3
+    c_mac = max([_display_width("macOS")] + [_display_width(r["mac"]) for r in rows]) + 3
+    c_oma = max([_display_width("Omarchy")] + [_display_width(r["omarchy"]) for r in rows])
+    header = (
+        f"{_pad_display('功能名称', c_name)}"
+        f"{_pad_display('Windows', c_win)}"
+        f"{_pad_display('macOS', c_mac)}"
+        f"Omarchy"
+    )
+    print(header)
+    print("-" * max(72, _display_width(header) + max(0, c_oma - _display_width("Omarchy"))))
+    for r in rows:
+        print(
+            f"{_pad_display(r['name'], c_name)}"
+            f"{_pad_display(r['windows'], c_win)}"
+            f"{_pad_display(r['mac'], c_mac)}"
+            f"{r['omarchy']}"
+        )
+
+
 def cmd_cheatsheet(engine: OmniPalEngine, args):
     if args.mode:
         clean_mode = args.mode.lower().strip()
@@ -179,6 +352,14 @@ def cmd_cheatsheet(engine: OmniPalEngine, args):
             print(f"Error: Unknown profile '{clean_mode}'. Available profiles: {', '.join(sorted(engine.profiles.keys()))}", file=sys.stderr)
             sys.exit(2)
     include_omarchy = getattr(args, "with_omarchy", False)
+    if getattr(args, "bundle", False):
+        bundle = engine.cheatsheet_bundle(include_omarchy=include_omarchy)
+        if args.json:
+            print(json.dumps(bundle, indent=2, ensure_ascii=False))
+            return
+        _print_cheatsheet_bundle_table(bundle)
+        return
+
     sheet = engine.cheatsheet(args.mode, include_omarchy=include_omarchy)
     state = engine.get_state()
     mode_name = args.mode or state.get("mode", "omarchy")
@@ -187,18 +368,15 @@ def cmd_cheatsheet(engine: OmniPalEngine, args):
         return
 
     print(f"=== OmniPal 快捷键速查表 [{mode_name}] ===")
-    if not sheet:
-        print("  （原生模式下使用系统默认快捷键，无覆盖）")
-        return
+    col1_w = max([_display_width("快捷键")] + [_display_width(item["key"]) for item in sheet]) + 2
+    col2_w = max([_display_width("功能名称")] + [_display_width(item["name"]) for item in sheet]) + 4
 
-    col1_w = max(len(item["key"]) for item in sheet) + 2
-    col2_w = max(len(item["name"]) for item in sheet) + 4
-
-    print(f"{'快捷键'.ljust(col1_w)}{'功能名称'.ljust(col2_w)}{'功能描述'}")
-    print("-" * 65)
+    header = f"{_pad_display('快捷键', col1_w)}{_pad_display('功能名称', col2_w)}功能描述"
+    print(header)
+    print("-" * max(65, _display_width(header)))
     for item in sheet:
-        key_str = item["key"].ljust(col1_w)
-        name_str = item["name"].ljust(col2_w)
+        key_str = _pad_display(item["key"], col1_w)
+        name_str = _pad_display(item["name"], col2_w)
         desc_str = item["description"]
         print(f"{key_str}{name_str}{desc_str}")
 
@@ -209,6 +387,23 @@ def cmd_send(engine: OmniPalEngine, args):
 def cmd_snap(engine: OmniPalEngine, args):
     success = engine.snap(args.zone, target_address=getattr(args, "address", None), no_hud=getattr(args, "no_hud", False))
     if not success:
+        sys.exit(1)
+
+def cmd_window(engine: OmniPalEngine, args):
+    if args.action == "move" and not args.workspace:
+        print("❌ window move 需要指定目标工作区 ID", file=sys.stderr)
+        sys.exit(2)
+    fn = getattr(engine, "window_action", None)
+    if not callable(fn):
+        print("❌ 当前引擎未提供 window_action 接口", file=sys.stderr)
+        sys.exit(1)
+    try:
+        ok = fn(args.action, args.address, getattr(args, "workspace", None))
+    except ValueError as e:
+        print(f"❌ 窗口操作参数无效: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not ok:
+        print(f"❌ 窗口操作失败: {args.action} {args.address}", file=sys.stderr)
         sys.exit(1)
 
 def cmd_snap_layouts(engine: OmniPalEngine, args):
@@ -228,6 +423,8 @@ def cmd_benchmark(engine: OmniPalEngine, args):
     if args.json:
         print(json.dumps(res, indent=2))
         return
+    if res.get("dry_run"):
+        print("⚠️ 当前为 dry-run（未调用真实 compositor），以下耗时仅供管线冒烟参考，不代表真机延迟")
     print("⚡ OmniPal 性能基准测试与耗时统计:")
     print(f"  • Schema 与模式文件解析: {res.get('parse_ms')} ms")
     print(f"  • 批量绑定覆盖 (Windows): {res.get('switch_windows_ms')} ms")
@@ -403,7 +600,7 @@ def cmd_doctor(engine: OmniPalEngine, args):
 
     wp = diag.get("window_policy", {})
     if wp.get("overridden"):
-        name = {"tiled": "平铺", "scrolling": "滚动", "floating": "浮动"}.get(wp.get("policy"), wp.get("policy"))
+        name = WINDOW_MODE_NAMES.get(wp.get("policy"), wp.get("policy"))
         print(f"  • 窗口策略: ⚠️ 已覆盖：全局{name}覆盖了各模式自带的平铺/浮动设置；"
               f"恢复跟随模式请运行 omni-profile window-policy set follow-profile")
     else:
@@ -458,12 +655,21 @@ def cmd_titlebars(engine: OmniPalEngine, args):
             print("开启" if st else "关闭")
     elif action == "on":
         ok = engine.set_titlebars(True)
-        print("✅ 窗口标题栏已开启（已记住配置）" if ok else "❌ 开启失败")
+        if not ok:
+            print("❌ 开启失败（hyprbars 插件未加载）", file=sys.stderr)
+            sys.exit(1)
+        print("✅ 窗口标题栏已开启（已记住配置）")
     elif action == "off":
         ok = engine.set_titlebars(False)
-        print("✅ 窗口标题栏已关闭（已记住配置）" if ok else "❌ 关闭失败")
+        if not ok:
+            print("❌ 关闭失败（hyprbars 插件未加载）", file=sys.stderr)
+            sys.exit(1)
+        print("✅ 窗口标题栏已关闭（已记住配置）")
     elif action == "toggle":
         new_st = engine.toggle_titlebars()
+        if new_st is None:
+            print("❌ 切换失败（hyprbars 插件未加载）", file=sys.stderr)
+            sys.exit(1)
         print(f"✅ 窗口标题栏已{'开启' if new_st else '关闭'}（已记住配置）")
 
 def cmd_desktop(engine: OmniPalEngine, args):
@@ -514,9 +720,8 @@ def cmd_export(engine: OmniPalEngine, args):
     print(f"✅ 已导出 '{p_id}' 到 {out}")
 
 def cmd_import(engine: OmniPalEngine, args):
-    import tempfile, os, io, contextlib
-    from scripts.check_consistency import _validate_profile_file
-    from engine.omnipal.profiles import validate_protected_bindings
+    import tempfile, io, contextlib
+    from engine.omnipal.profiles import validate_fixed_bindings, validate_profile_file, validate_protected_bindings
     try:
         raw = _read_import_text(args.file, "模式文件")
         p_data = json.loads(raw)
@@ -532,6 +737,9 @@ def cmd_import(engine: OmniPalEngine, args):
     p_id = str(p_data.get("id", "")).lower().strip()
     if not PROFILE_ID_RE.match(p_id):
         print(f"❌ 模式 ID '{p_id}' 不合法：只能用小写字母、数字、- 和 _，最长 32 位。可用 --id 指定新 ID", file=sys.stderr)
+        sys.exit(1)
+    if p_id == "omarchy":
+        print("❌ 不能覆盖内置原生模式 'omarchy'（请使用 --id 指定其他模式 ID）", file=sys.stderr)
         sys.exit(1)
     p_data["id"] = p_id
     name = p_data.get("name", p_id)
@@ -550,22 +758,30 @@ def cmd_import(engine: OmniPalEngine, args):
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td) / f"{p_id}.json"
         tmp.write_text(json.dumps(p_data, ensure_ascii=False), encoding="utf-8")
-        if not _validate_profile_file(tmp, valid_actions):
+        if not validate_profile_file(tmp, valid_actions):
             print("❌ 校验未通过，未导入", file=sys.stderr)
             sys.exit(1)
-        # System-critical combos (e.g. the Omarchy menu key) are rejected here too,
+        # Fixed entry points and system-critical combos are rejected here too,
         # not just in check_consistency.py, so `import` can't smuggle one in.
+        with contextlib.redirect_stdout(io.StringIO()):
+            fixed_ok = validate_fixed_bindings(engine.root_dir, valid_actions, [tmp])
+        if not fixed_ok:
+            print("❌ 覆盖了 OmniPal 固定入口快捷键，未导入", file=sys.stderr)
+            sys.exit(1)
         with contextlib.redirect_stdout(io.StringIO()):
             protected_ok = validate_protected_bindings(engine.root_dir, [tmp])
         if not protected_ok:
             print("❌ 覆盖了系统保护键位，未导入", file=sys.stderr)
             sys.exit(1)
 
-    # 自定义命令会在按键时被执行，导入前列出来让用户心里有数
+    # 自定义命令会在按键时被执行，导入前列出来让用户心里有数（控制字符转义防终端欺骗）
     commands = []
     for b in p_data.get("bindings", []):
         if b.get("action") not in LUA_DISPATCHERS and b.get("arg"):
-            commands.append(f"  {b.get('mod', '')} {b.get('key', '')}  ->  {b['arg']}")
+            mod_txt = _sanitize_terminal_text(b.get("mod", ""))
+            key_txt = _sanitize_terminal_text(b.get("key", ""))
+            arg_txt = _sanitize_terminal_text(b["arg"])
+            commands.append(f"  {mod_txt} {key_txt}  ->  {arg_txt}")
     if commands:
         print("⚠️  这个模式会在按键时执行以下命令，请确认来源可信：")
         print("\n".join(commands))
@@ -580,11 +796,9 @@ def cmd_import(engine: OmniPalEngine, args):
     dest_dir = engine.user_profiles_dir
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{p_id}.json"
-    fd, tmp_path = tempfile.mkstemp(dir=dest_dir, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(p_data, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp_path, dest)
+    if not atomic_write_json(dest, p_data, indent=2):
+        print(f"❌ 写入模式文件 {dest} 失败", file=sys.stderr)
+        sys.exit(1)
     print(f"✅ 已导入 '{p_id}'（{len(p_data.get('bindings', []))} 个快捷键）到 {dest}")
     print(f"   切换: omni-profile switch {p_id}")
     _resync_menu()
@@ -649,7 +863,6 @@ def _resolve_current_class(engine: OmniPalEngine, args):
     return cls
 
 def cmd_rules(engine: OmniPalEngine, args):
-    data = engine.load_app_rules()
     act = args.rules_action or "list"
     if act in ("add", "test") and getattr(args, "current", False):
         if act == "add":
@@ -663,7 +876,9 @@ def cmd_rules(engine: OmniPalEngine, args):
     if act == "test" and not args.window_class:
         print("❌ 用法: omni-profile rules test <窗口类名>，或 omni-profile rules test --current", file=sys.stderr)
         sys.exit(1)
+
     if act == "list":
+        data = engine.load_app_rules()
         if getattr(args, "json", False):
             print(json.dumps(data, ensure_ascii=False))
             return
@@ -674,25 +889,9 @@ def cmd_rules(engine: OmniPalEngine, args):
             flag = "" if r.get("enabled", True) else " [停用]"
             print(f"  {i}. {r['class']} ({r.get('match', 'exact')}) -> {r['mode']}{flag}")
         return
-    if act == "add":
-        data["rules"] = [r for r in data["rules"] if r["class"] != args.window_class]
-        data["rules"].append({"class": args.window_class, "match": args.match, "mode": args.mode, "enabled": True})
-    elif act == "remove":
-        before = len(data["rules"])
-        data["rules"] = [r for r in data["rules"] if r["class"] != args.window_class]
-        if len(data["rules"]) == before:
-            print(f"❌ 没有找到 {args.window_class} 的规则"); sys.exit(1)
-    elif act == "toggle":
-        hit = [r for r in data["rules"] if r["class"] == args.window_class]
-        if not hit:
-            print(f"❌ 没有找到 {args.window_class} 的规则"); sys.exit(1)
-        for r in hit:
-            r["enabled"] = not r.get("enabled", True)
-    elif act in ("enable", "disable"):
-        data["enabled"] = act == "enable"
-    elif act == "default":
-        data["default_mode"] = None if args.mode == "none" else args.mode
-    elif act == "export":
+
+    if act == "export":
+        data = engine.load_app_rules()
         text = json.dumps({"omnipal_app_rules": 1, **data}, ensure_ascii=False, indent=2) + "\n"
         if not args.output or args.output == "-":
             sys.stdout.write(text); return
@@ -705,7 +904,14 @@ def cmd_rules(engine: OmniPalEngine, args):
             print(f"❌ 写入 {out} 失败: {e.strerror or e}", file=sys.stderr); sys.exit(1)
         print(f"✅ 已导出 {len(data['rules'])} 条应用规则到 {out}")
         return
-    elif act == "import":
+
+    if act == "test":
+        data = engine.load_app_rules()
+        r = engine.match_app_rule(args.window_class, data)
+        print(f"{args.window_class} -> {r['mode'] if r else '无匹配'}")
+        return
+
+    if act == "import":
         try:
             raw = _read_import_text(args.file, "规则文件")
             incoming = json.loads(raw)
@@ -714,9 +920,10 @@ def cmd_rules(engine: OmniPalEngine, args):
         if not isinstance(incoming, dict) or not isinstance(incoming.get("rules"), list):
             print("❌ 不是有效的应用规则文件（缺少 rules 列表）", file=sys.stderr); sys.exit(1)
         new_rules, skipped = [], []
+        seen_new = set()
         for r in incoming["rules"]:
             if not isinstance(r, dict) or not isinstance(r.get("class"), str) or not r["class"].strip() \
-                    or not isinstance(r.get("mode"), str) or not r["mode"]:
+                    or not isinstance(r.get("mode"), str) or not r["mode"].strip():
                 skipped.append(str(r)[:120]); continue
             cls = r["class"].strip()
             if len(cls) > 256:
@@ -729,48 +936,137 @@ def cmd_rules(engine: OmniPalEngine, args):
                     validate_app_rule_pattern(cls)
                 except ValueError as e:
                     skipped.append(f"{cls}（{e}）"); continue
-            if r["mode"] not in engine.profiles:
-                skipped.append(f"{cls} -> {r['mode']}（本机没有这个模式，可先用 import 导入对应 profile）"); continue
+            mode = r["mode"].lower().strip()
+            if mode not in engine.profiles:
+                skipped.append(f"{cls} -> {mode}（本机没有这个模式，可先用 import 导入对应 profile）"); continue
+            cls_key = cls.lower()
+            if cls_key in seen_new:
+                new_rules = [nr for nr in new_rules if nr["class"].lower() != cls_key]
+            seen_new.add(cls_key)
             new_rules.append({"class": cls, "match": match,
-                              "mode": r["mode"], "enabled": bool(r.get("enabled", True))})
-        if args.replace:
-            data["rules"] = new_rules
-            dm = incoming.get("default_mode")
-            if dm is None or (isinstance(dm, str) and dm in engine.profiles):
-                data["default_mode"] = dm
-        else:
-            incoming_classes = {r["class"] for r in new_rules}
-            data["rules"] = [r for r in data["rules"] if r["class"] not in incoming_classes] + new_rules
-        try:
-            engine.save_app_rules(data)
-        except (ValueError, Exception) as e:
-            print(f"❌ {e}", file=sys.stderr); sys.exit(1)
+                              "mode": mode, "enabled": bool(r.get("enabled", True))})
+        with engine_lock():
+            data = engine.load_app_rules()
+            if args.replace:
+                data["rules"] = new_rules
+                dm = incoming.get("default_mode")
+                if dm is None:
+                    data["default_mode"] = None
+                elif isinstance(dm, str) and dm.lower().strip() in engine.profiles:
+                    data["default_mode"] = dm.lower().strip()
+            else:
+                incoming_classes = {r["class"].lower() for r in new_rules}
+                data["rules"] = [
+                    r for r in data["rules"]
+                    if str(r.get("class", "")).strip().lower() not in incoming_classes
+                ] + new_rules
+            try:
+                engine.save_app_rules(data)
+            except (ValueError, Exception) as e:
+                print(f"❌ {e}", file=sys.stderr); sys.exit(1)
         print(f"✅ 已导入 {len(new_rules)} 条应用规则（{'替换' if args.replace else '合并'}）")
         for sk in skipped:
             print(f"  ⚠️  跳过: {sk}")
         return
-    elif act == "test":
-        r = engine.match_app_rule(args.window_class, data)
-        print(f"{args.window_class} -> {r['mode'] if r else '无匹配'}")
-        return
-    try:
-        engine.save_app_rules(data)
-    except ValueError as e:
-        print(f"❌ {e}"); sys.exit(1)
+
+    # Mutating subcommands: add / remove / toggle / enable / disable / default
+    if act == "add":
+        cls = args.window_class.strip()
+        mode = args.mode.lower().strip()
+        if not cls:
+            print("❌ 窗口类名不能为空", file=sys.stderr); sys.exit(1)
+        if len(cls) > 256:
+            print("❌ 窗口类名超过 256 字符上限", file=sys.stderr); sys.exit(1)
+        if mode not in engine.profiles:
+            print(f"❌ 未知模式 '{mode}'", file=sys.stderr); sys.exit(1)
+        if args.match == "regex":
+            try:
+                validate_app_rule_pattern(cls)
+            except ValueError as e:
+                print(f"❌ {e}", file=sys.stderr); sys.exit(1)
+    elif act == "default":
+        dm = args.mode.lower().strip()
+        new_dm = None if dm == "none" else dm
+        if new_dm is not None and new_dm not in engine.profiles:
+            print(f"❌ 未知模式 '{new_dm}'", file=sys.stderr); sys.exit(1)
+
+    with engine_lock():
+        data = engine.load_app_rules()
+        if act == "add":
+            cls = args.window_class.strip()
+            cls_key = cls.lower()
+            mode = args.mode.lower().strip()
+            data["rules"] = [
+                r for r in data["rules"]
+                if str(r.get("class", "")).strip().lower() != cls_key
+            ]
+            data["rules"].append({"class": cls, "match": args.match, "mode": mode, "enabled": True})
+        elif act == "remove":
+            cls_key = args.window_class.strip().lower()
+            before = len(data["rules"])
+            data["rules"] = [
+                r for r in data["rules"]
+                if str(r.get("class", "")).strip().lower() != cls_key
+            ]
+            if len(data["rules"]) == before:
+                print(f"❌ 没有找到 {args.window_class} 的规则", file=sys.stderr); sys.exit(1)
+        elif act == "toggle":
+            cls_key = args.window_class.strip().lower()
+            hit = [
+                r for r in data["rules"]
+                if str(r.get("class", "")).strip().lower() == cls_key
+            ]
+            if not hit:
+                print(f"❌ 没有找到 {args.window_class} 的规则", file=sys.stderr); sys.exit(1)
+            for r in hit:
+                r["enabled"] = not r.get("enabled", True)
+        elif act in ("enable", "disable"):
+            data["enabled"] = act == "enable"
+        elif act == "default":
+            dm = args.mode.lower().strip()
+            data["default_mode"] = None if dm == "none" else dm
+        try:
+            engine.save_app_rules(data)
+        except ValueError as e:
+            print(f"❌ {e}", file=sys.stderr); sys.exit(1)
     print("✅ 应用规则已保存，守护进程会在下次切换焦点时生效")
 
-def main():
-    engine = OmniPalEngine(PROJECT_ROOT)
-    # Retired modes (kde) fall back to windows; rules targeting them are dropped.
-    for line in engine.migrate_retired_modes():
-        print(f"📦 已迁移已移除的模式 (fallback windows): {line}", file=sys.stderr)
-    _drop_retired_menu_entries()
 
+def _is_readonly_command(args) -> bool:
+    """Returns True for non-mutating query subcommands that must not run migrations."""
+    cmd = getattr(args, "command", None)
+    if cmd in ("status", "list", "diff", "cheatsheet", "snap-layouts", "export", "version"):
+        return True
+    if cmd == "doctor":
+        return not getattr(args, "fix", False)
+    if cmd == "window-policy":
+        return getattr(args, "policy_action", None) is None
+    if cmd == "floating-size":
+        return getattr(args, "floating_size_action", None) is None
+    if cmd == "persist":
+        return getattr(args, "persist_action", None) == "status"
+    if cmd == "rules":
+        return (getattr(args, "rules_action", None) or "list") in ("list", "export", "test")
+    if cmd == "menu":
+        return getattr(args, "menu_action", None) == "status"
+    if cmd == "onboarding":
+        return getattr(args, "onboarding_action", None) == "status"
+    if cmd in ("titlebars", "titlebar"):
+        return getattr(args, "action", None) == "status"
+    return False
+
+
+def main():
     parser = argparse.ArgumentParser(
         prog="omni-profile",
-        description="OmniPal 运行时内存热切换控制工具 (v1.9.0)"
+        description=f"OmniPal 运行时内存热切换控制工具 (v{VERSION})"
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     subparsers = parser.add_subparsers(dest="command", help="子命令")
+
+    # version
+    p_ver = subparsers.add_parser("version", help="显示 OmniPal 版本号")
+    p_ver.add_argument("--json", action="store_true", help="以 JSON 格式输出")
 
     # status
     p_status = subparsers.add_parser("status", help="查看当前模式与状态")
@@ -808,26 +1104,36 @@ def main():
 
     # restore
     p_restore = subparsers.add_parser("restore", help="撤销所有覆盖，恢复系统原始快捷键")
+    p_restore.add_argument("--teardown", action="store_true", help="完整卸载清理：同时解绑固定入口并强制还原工作区布局")
     p_restore.set_defaults(func=cmd_restore)
 
     # cheatsheet
     p_cheat = subparsers.add_parser("cheatsheet", help="查看当前模式快捷键速查表")
     p_cheat.add_argument("mode", nargs="?", default=None, help="指定模式（默认当前）")
     p_cheat.add_argument("--with-omarchy", action="store_true", help="同时包含 Omarchy 4.5 原生系统与智能体快捷键")
+    p_cheat.add_argument("--bundle", action="store_true", help="一次性输出所有模式速查表、当前状态与原生接管信息（供 HUD 使用）")
     p_cheat.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_cheat.set_defaults(func=cmd_cheatsheet)
 
-    # snap
+    # send
     p_send = subparsers.add_parser("send", help="把快捷键转发给当前窗口（终端自动改为 Ctrl+Shift）")
     p_send.add_argument("keys", nargs="+", help="例如: CTRL W")
     p_send.add_argument("--class", dest="window_class", default=None, help="指定窗口类名（默认读取当前焦点窗口）")
     p_send.set_defaults(func=cmd_send)
 
+    # snap
     p_snap = subparsers.add_parser("snap", help="触发窗口贴靠分屏或呼出贴靠布局菜单")
-    p_snap.add_argument("zone", help="目标贴靠区域 (如 left, right, top-left, center, third-center) 或 layouts (呼出选择器)")
+    p_snap.add_argument("zone", help="目标贴靠区域 (如 left, right, five-sixths-left, center)、layouts (呼出选择器) 或 undo (撤回上一窗口大小)")
     p_snap.add_argument("address", nargs="?", default=None, help="目标窗口十六进制地址 (如 0x56c7c335e060，默认探测鼠标悬停窗口或活动窗口)")
     p_snap.add_argument("--no-hud", action="store_true", help="静默贴靠，不弹出视觉 HUD 反馈")
     p_snap.set_defaults(func=cmd_snap)
+
+    # window
+    p_win = subparsers.add_parser("window", help="执行受控窗口操作（供插件调用）")
+    p_win.add_argument("action", choices=["focus", "close", "move"], help="窗口操作类型")
+    p_win.add_argument("address", help="目标窗口十六进制地址 (如 0x56c7c335e060)")
+    p_win.add_argument("workspace", nargs="?", default=None, help="目标工作区 ID（仅 move 需要）")
+    p_win.set_defaults(func=cmd_window)
 
     # snap-layouts
     p_snap_layouts = subparsers.add_parser("snap-layouts", help="获取规范窗口贴靠布局与区域配置")
@@ -924,6 +1230,16 @@ def main():
     wp_set.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 格式输出结果")
     wp_set.set_defaults(func=cmd_window_policy)
 
+    # floating-size：查看 / set <native|golden|silver|area-golden>
+    p_fs = subparsers.add_parser("floating-size", help="查看或设置浮动窗口比例预设")
+    p_fs.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_fs.set_defaults(func=cmd_floating_size, floating_size_action=None)
+    fs_sub = p_fs.add_subparsers(dest="floating_size_action")
+    fs_set = fs_sub.add_parser("set", help="设置浮动窗口比例")
+    fs_set.add_argument("preset", choices=FLOATING_SIZE_CHOICES, help="native 原生 / golden 0.618×0.70 / silver 0.70×0.78 / area-golden 0.75×0.82")
+    fs_set.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 格式输出结果")
+    fs_set.set_defaults(func=cmd_floating_size)
+
     # unpin
     p_unpin = subparsers.add_parser("unpin", help="取消窗口的全局置顶/固定状态（解除 Super+O 置顶）")
     p_unpin.add_argument("address", nargs="?", default=None, help="目标窗口地址（如 0x556813f26970，默认当前焦点或唯一的置顶窗口）")
@@ -937,6 +1253,9 @@ def main():
     p_tb.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     p_tb.set_defaults(func=cmd_titlebars)
 
+    p_dock = subparsers.add_parser("dock", help="查看 Dock 显示状态或切换自动隐藏")
+    p_dock.add_argument("dock_action", choices=["status", "toggle"])
+
     # desktop
     p_dt = subparsers.add_parser("desktop", help="显示桌面或恢复窗口（对齐 Windows 的 Win+D）")
     p_dt.add_argument("action", nargs="?", default="toggle", choices=["toggle"], help="操作（默认 toggle）")
@@ -947,6 +1266,32 @@ def main():
     if not args.command:
         parser.print_help()
         sys.exit(0)
+
+    if args.command == "version":
+        if getattr(args, "json", False):
+            print(json.dumps({"version": VERSION}))
+        else:
+            print(f"OmniPal {VERSION}")
+        return
+
+    if args.command == "daemon":
+        run_daemon()
+        return
+
+    if args.command == "dock":
+        try:
+            print(dock_visibility(toggle=args.dock_action == "toggle"))
+        except RuntimeError as error:
+            print(error, file=sys.stderr)
+            sys.exit(1)
+        return
+
+    engine = OmniPalEngine(PROJECT_ROOT)
+    if not _is_readonly_command(args):
+        # Retired modes (kde) fall back to windows; rules targeting them are dropped.
+        for line in engine.migrate_retired_modes():
+            print(f"📦 已迁移已移除的模式 (fallback windows): {line}", file=sys.stderr)
+        _drop_retired_menu_entries()
 
     args.func(engine, args)
 

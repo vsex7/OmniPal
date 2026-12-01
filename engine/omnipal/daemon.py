@@ -1,6 +1,6 @@
 """Daemon entry points: socket watcher, persisted-profile restore, run_daemon."""
 
-import atexit
+import fcntl
 import os
 import signal
 import socket
@@ -9,13 +9,17 @@ import threading
 import time
 from typing import Optional
 
-from engine.omnipal.paths import (PID_FILE, STATE_FILE, _resolve_run_dir)
-from engine.omnipal.util import (_debug)
-from engine.omnipal.hypr_ipc import (find_socket2_path, hyprland_socket_ready)
-from engine.omnipal.profiles import (is_special_window)
-from engine.omnipal.core import (OmniPalEngine)
+from engine.omnipal import paths
+from engine.omnipal.core import OmniPalEngine
+from engine.omnipal.hypr_ipc import find_socket2_path, hyprland_socket_ready
+from engine.omnipal.util import _debug, engine_lock
 
-def wait_for_hyprland(timeout: float = 30.0, interval: float = 0.5, stop_event: Optional[threading.Event] = None) -> bool:
+
+def wait_for_hyprland(
+    timeout: float = 30.0,
+    interval: float = 0.5,
+    stop_event: Optional[threading.Event] = None,
+) -> bool:
     """Bounded wait for a Hyprland instance socket to appear under $XDG_RUNTIME_DIR/hypr/."""
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
@@ -23,13 +27,16 @@ def wait_for_hyprland(timeout: float = 30.0, interval: float = 0.5, stop_event: 
             return True
         if time.monotonic() >= deadline or (stop_event is not None and stop_event.is_set()):
             return False
-        time.sleep(interval)
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                return False
+        else:
+            time.sleep(interval)
+
 
 def resolve_reapply_mode(engine: "OmniPalEngine") -> str:
-    """Mode the daemon should (re-)apply: the live state written by a successful switch in this
-    session, else the persisted profile. A missing state file (fresh tmpfs after reboot, or a
-    failed startup restore) must not hide the persisted profile."""
-    if STATE_FILE.exists():
+    """Mode the daemon should (re-)apply: live state mode if present, else persisted profile."""
+    if paths.STATE_FILE.exists():
         mode = engine.get_state().get("mode", "omarchy")
         if mode in engine.profiles:
             return mode
@@ -38,256 +45,318 @@ def resolve_reapply_mode(engine: "OmniPalEngine") -> str:
         return persisted
     return "omarchy"
 
-def restore_persisted_profile(engine: "OmniPalEngine", attempts: int = 4, base_delay: float = 1.0,
-                              wait_timeout: float = 30.0, sleep=time.sleep) -> bool:
+
+def restore_persisted_profile(
+    engine: "OmniPalEngine",
+    attempts: int = 4,
+    base_delay: float = 1.0,
+    wait_timeout: float = 30.0,
+    sleep=time.sleep,
+    stop_event: Optional[threading.Event] = None,
+) -> bool:
     """Waits for Hyprland, then applies the persisted profile with retry + exponential backoff."""
     mode = engine.get_persisted_profile()
     if not mode or mode == "omarchy":
         # Native mode still gets the fixed OmniPal entry points.
-        if wait_for_hyprland(timeout=wait_timeout):
+        if wait_for_hyprland(timeout=wait_timeout, stop_event=stop_event):
             engine.apply_fixed_bindings()
         return True
-    if not wait_for_hyprland(timeout=wait_timeout):
-        print(f"⚠️ Hyprland socket not found after {wait_timeout:.0f}s; will restore '{mode}' when the socket appears.", file=sys.stderr, flush=True)
+    if not wait_for_hyprland(timeout=wait_timeout, stop_event=stop_event):
+        print(
+            f"⚠️ Hyprland socket not found after {wait_timeout:.0f}s; will restore '{mode}' when the socket appears.",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
     print(f"🔌 Hyprland ready (HYPRLAND_INSTANCE_SIGNATURE={os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')}).", flush=True)
     delay = base_delay
     for attempt in range(1, attempts + 1):
+        if stop_event is not None and stop_event.is_set():
+            return False
         print(f"📦 Restoring persisted profile on startup: {mode} (attempt {attempt}/{attempts})", flush=True)
         try:
-            if engine.switch_mode(mode):
+            if engine.switch_mode(mode, sync_persistence=False):
                 print(f"✅ Restored persisted profile '{mode}'.", flush=True)
                 return True
         except Exception as e:
-            # Broad: switch_mode() may raise arbitrary errors; the retry loop
-            # must survive them to attempt the remaining attempts.
+            # Broad: switch_mode() may raise arbitrary errors; retry loop must survive them.
             print(f"Warning: Failed to restore persisted profile '{mode}': {e}", file=sys.stderr, flush=True)
         if attempt < attempts:
             print(f"Warning: restore of '{mode}' failed; retrying in {delay:.1f}s", file=sys.stderr, flush=True)
-            sleep(delay)
+            if sleep is time.sleep and stop_event is not None:
+                if stop_event.wait(delay):
+                    return False
+            else:
+                sleep(delay)
             delay *= 2
     print(f"❌ Giving up restoring persisted profile '{mode}' after {attempts} attempts.", file=sys.stderr, flush=True)
     return False
 
-def _watch_hyprland_socket2(engine: OmniPalEngine, stop_event: threading.Event):
-    """Watches Hyprland socket2 for config reload events to automatically re-apply active profile."""
+
+def _settle_on_connect(engine: OmniPalEngine) -> None:
+    """Re-verifies active bindings, window policy, and titlebars after connecting to socket2."""
+    with engine_lock():
+        engine._sync_state_from_disk()
+        curr_mode = resolve_reapply_mode(engine)
+        if curr_mode != "omarchy":
+            if engine.get_state().get("mode") != curr_mode or not engine.verify_overlay_bindings():
+                print(
+                    f"🔄 Socket connected: verified overlay bindings missing for '{curr_mode}'. Re-applying...",
+                    flush=True,
+                )
+                engine.switch_mode(curr_mode, sync_persistence=False)
+            else:
+                engine._apply_window_policy(force=True)
+        else:
+            engine._snapshot_baseline_bindings(force=True)
+            engine.apply_fixed_bindings()
+            engine._apply_window_policy(force=True)
+        persisted_tb = engine.get_persisted_titlebars()
+        if persisted_tb is not None:
+            engine.set_titlebars(persisted_tb, sync_persistence=False)
+
+
+def _handle_config_reload(engine: OmniPalEngine) -> None:
+    """Re-snapshots clean native binds after config reload and reapplies active overlay/policy."""
+    with engine_lock():
+        if hasattr(engine, "_load_catalog"):
+            engine._load_catalog()
+        engine._sync_state_from_disk()
+        engine._snapshot_baseline_bindings(force=True)
+        curr_mode = resolve_reapply_mode(engine)
+        if curr_mode != "omarchy":
+            print(f"🔄 Hyprland config reload detected. Re-applying {curr_mode} overlay...", flush=True)
+            engine._reinject_active_bindings(curr_mode)
+        else:
+            engine.apply_fixed_bindings()
+        eff_mode = engine.get_effective_window_mode()
+        if eff_mode in ("floating", "scrolling"):
+            print(f"🔄 Hyprland config reload detected. Re-applying {eff_mode} window policy...", flush=True)
+        engine._apply_window_policy(force=True)
+        persisted_tb = engine.get_persisted_titlebars()
+        if persisted_tb is not None:
+            engine.set_titlebars(persisted_tb, sync_persistence=False)
+
+
+def _workspace_id_from_event(line: str) -> Optional[str]:
+    """Parses workspace>>NAME / workspacev2>>ID,NAME into a bare workspace id."""
+    if line.startswith("workspacev2>>"):
+        payload = line[len("workspacev2>>"):]
+        return payload.split(",", 1)[0].strip() or None
+    if line.startswith("workspace>>"):
+        return line[len("workspace>>"):].strip() or None
+    return None
+
+
+def _log_lock_timeout(what: str, error: BaseException) -> None:
+    print(f"⚠️ {what}: engine lock timeout, event skipped ({error})", file=sys.stderr, flush=True)
+
+
+def _watch_hyprland_socket2(
+    engine: OmniPalEngine,
+    stop_event: threading.Event,
+    reload_settle_delay: float = 0.35,
+):
+    """Watches Hyprland socket2 for focus changes (app rules) and config reloads."""
+    settle_delay = max(0.0, float(reload_settle_delay))
     while not stop_event.is_set():
         socket_path = find_socket2_path()
         if not socket_path or not socket_path.exists():
             os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
-            time.sleep(2)
+            stop_event.wait(2.0)
             continue
         try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.connect(str(socket_path))
-            s.settimeout(2.0)
-            buffer = ""
-            last_class = None
-            cascade_counter = 0
-            last_reload_time = 0.0
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(str(socket_path))
+                s.settimeout(2.0)
+                raw_buf = b""
+                last_class: Optional[str] = None
+                last_ws_id: Optional[str] = None
+                pending_reload_deadline: Optional[float] = None
 
-            # Settle & verify keybindings upon socket connection (cold boot or compositor recovery)
-            curr_mode = resolve_reapply_mode(engine)
-            if curr_mode != "omarchy":
-                if engine.get_state().get("mode") != curr_mode or not engine.verify_overlay_bindings():
-                    print(f"🔄 Socket connected: verified overlay bindings missing for '{curr_mode}'. Re-applying...", flush=True)
-                    engine.switch_mode(curr_mode)
-                    eff_mode = engine.get_effective_window_mode()
-                    if eff_mode in ("floating", "scrolling"):
-                        engine._set_applied_window_mode("tiled")
-                        engine._apply_window_policy(force=True)
-                    else:
-                        engine._apply_window_policy(force=True)
-            persisted_tb = engine.get_persisted_titlebars()
-            if persisted_tb is not None:
-                engine.set_titlebars(persisted_tb, sync_persistence=False)
-
-            while not stop_event.is_set():
                 try:
-                    data = s.recv(4096)
-                    if not data:
+                    _settle_on_connect(engine)
+                except TimeoutError as e:
+                    # Lock contention must not tear down the socket: the next
+                    # event (or reconnect) will retry the settle.
+                    _log_lock_timeout("socket settle", e)
+
+                while not stop_event.is_set():
+                    if pending_reload_deadline is not None:
+                        remaining = pending_reload_deadline - time.monotonic()
+                        if remaining <= 0:
+                            pending_reload_deadline = None
+                            try:
+                                _handle_config_reload(engine)
+                            except TimeoutError as e:
+                                _log_lock_timeout("config reload handling", e)
+                            continue
+                        s.settimeout(min(0.05, max(0.005, remaining)))
+                    else:
+                        s.settimeout(2.0)
+                    try:
+                        data = s.recv(4096)
+                        if not data:
+                            break
+                        raw_buf += data
+                        while b"\n" in raw_buf:
+                            raw_line, raw_buf = raw_buf.split(b"\n", 1)
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if line.startswith("activewindow>>"):
+                                win_class = line[len("activewindow>>"):].split(",", 1)[0]
+                                if win_class != last_class:
+                                    last_class = win_class
+                                    try:
+                                        switched = engine.apply_app_rule(win_class)
+                                    except TimeoutError as e:
+                                        _log_lock_timeout(f"app rule for {win_class!r}", e)
+                                        switched = None
+                                    if switched:
+                                        print(f"🎯 {win_class} -> {switched}", flush=True)
+                            elif line.startswith("workspace>>") or line.startswith("workspacev2>>"):
+                                ws_id = _workspace_id_from_event(line)
+                                if ws_id and ws_id != last_ws_id:
+                                    last_ws_id = ws_id
+                                    try:
+                                        engine.apply_window_policy_to_workspace(ws_id)
+                                    except TimeoutError as e:
+                                        _log_lock_timeout(f"workspace policy for {ws_id}", e)
+                            elif line == "configreloaded>>":
+                                pending_reload_deadline = time.monotonic() + settle_delay
+                    except socket.timeout:
+                        continue
+                    except Exception:
+                        # Broad: unexpected socket error tears down connection; outer loop reconnects.
                         break
-                    buffer += data.decode("utf-8", errors="ignore")
-                    while "\n" in buffer:
-                        line, buffer = buffer.split("\n", 1)
-                        line = line.strip()
-                        if line.startswith("activewindow>>"):
-                            win_class = line[len("activewindow>>"):].split(",", 1)[0]
-                            if win_class and win_class != last_class:
-                                last_class = win_class
-                                switched = engine.apply_app_rule(win_class)
-                                if switched:
-                                    print(f"🎯 {win_class} -> {switched}", flush=True)
-                        elif line == "configreloaded>>":
-                            now = time.monotonic()
-                            if now - last_reload_time < 1.0:
-                                continue
-                            last_reload_time = now
-                            time.sleep(0.1)  # Debounce settle time
-                            eff_mode = engine.get_effective_window_mode()
-                            if eff_mode in ("floating", "scrolling"):
-                                print(f"🔄 Hyprland config reload detected. Re-applying {eff_mode} window rule...", flush=True)
-                                engine._set_applied_window_mode("tiled")
-                                engine._apply_window_policy(force=True)
-                            curr_mode = resolve_reapply_mode(engine)
-                            if curr_mode != "omarchy":
-                                print(f"🔄 Hyprland config reload detected. Re-applying {curr_mode} overlay...", flush=True)
-                                engine.switch_mode(curr_mode)
-                            else:
-                                engine._snapshot_baseline_bindings(force=True)
-                                engine.apply_fixed_bindings()
-                            persisted_tb = engine.get_persisted_titlebars()
-                            if persisted_tb is not None:
-                                engine.set_titlebars(persisted_tb, sync_persistence=False)
-                        elif line.startswith("openwindow>>"):
-                            eff_mode = engine.get_effective_window_mode()
-                            if eff_mode == "floating":
-                                payload = line[len("openwindow>>"):].strip()
-                                parts = payload.split(",", 3)
-                                if parts:
-                                    raw_addr = parts[0].strip()
-                                    ws_name = parts[1].strip() if len(parts) > 1 else ""
-                                    cls_name = parts[2].strip() if len(parts) > 2 else ""
-                                    win_title = parts[3].strip() if len(parts) > 3 else ""
-                                    if raw_addr:
-                                        addr = f"0x{raw_addr}" if not raw_addr.startswith("0x") else raw_addr
-                                        skip, is_dlg = is_special_window(
-                                            cls_name=cls_name,
-                                            title=win_title,
-                                            ws_name=ws_name
-                                        )
-                                        if skip:
-                                            continue
-                                        if OmniPalEngine.keeps_own_size(cls_name):
-                                            # scrcpy etc.: float only; user's own size/move rules win
-                                            engine._apply_golden_cascade_geometry(addr, keep_size=True)
-                                        elif is_dlg:
-                                            engine._apply_golden_cascade_geometry(addr, is_dialog=True)
-                                        else:
-                                            # Golden terraced cascade (like f0adc4f); no size cap for new windows
-                                            engine._apply_golden_cascade_geometry(
-                                                addr, step=cascade_counter, is_dialog=False)
-                                            engine._remember_floated(addr)
-                                            cascade_counter = (cascade_counter + 1) % 6
-                except socket.timeout:
-                    continue
-                except Exception:
-                    # Broad: any unexpected socket error tears down this
-                    # connection; the outer handler below reconnects.
-                    break
-            s.close()
         except Exception:
-            # Broad: the watcher must never die; drop the cached signature
-            # and reconnect after a pause.
+            # Broad: watcher must never die; drop cached signature and pause via stop_event.
             os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
-            time.sleep(2)
+            stop_event.wait(2.0)
+
 
 def run_daemon():
-    """Runs OmniPal Engine as a foreground daemon with socket2 listener and signal traps."""
+    """Runs OmniPal Engine as a foreground daemon with socket2 listener and signal safety."""
+    stop_event = threading.Event()
+
+    def sig_handler(signum, frame):
+        # Async-signal-safe: only set the shutdown event; main thread handles teardown.
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, sig_handler)
+    signal.signal(signal.SIGTERM, sig_handler)
+    signal.signal(signal.SIGHUP, sig_handler)
     try:
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     except (ValueError, AttributeError, OSError):
         pass
 
-    _resolve_run_dir()
+    paths._resolve_run_dir()
     engine = OmniPalEngine()
     engine._ensure_run_dir()
 
-    # Enforce single instance daemon lock
-    if PID_FILE.exists():
-        try:
-            existing_pid = int(PID_FILE.read_text().strip())
-            os.kill(existing_pid, 0)
-            print(f"⚠️ OmniPal Engine daemon is already running (PID: {existing_pid}). Exiting cleanly.", flush=True)
-            return
-        except (ValueError, ProcessLookupError):
-            pass
-        except PermissionError:
-            print("⚠️ OmniPal Engine daemon is already running. Exiting cleanly.", flush=True)
-            return
-
-    # Record PID
+    pid_fh = open(paths.PID_FILE, "a+", encoding="utf-8")
     try:
-        PID_FILE.write_text(str(os.getpid()))
-    except OSError as _e:
-        _debug(_e)
+        fcntl.flock(pid_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pid_fh.seek(0)
+        existing = pid_fh.read().strip()
+        pid_fh.close()
+        suffix = f" (PID: {existing})" if existing else ""
+        print(f"⚠️ OmniPal Engine daemon is already running{suffix}. Exiting cleanly.", flush=True)
+        return
+
+    pid_fh.seek(0)
+    pid_fh.truncate()
+    pid_fh.write(str(os.getpid()))
+    pid_fh.flush()
 
     print(f"🚀 OmniPal Engine daemon started (PID: {os.getpid()}). Watching for signals & Hyprland events...", flush=True)
 
-    # Retired modes (kde) fall back to windows; rules targeting them are dropped.
-    for line in engine.migrate_retired_modes():
-        print(f"📦 Migrated retired mode: {line}", flush=True)
+    worker: Optional[threading.Thread] = None
+    cleaned = False
 
-    # Check and restore persisted window policy and profile on startup
-    persisted_status = engine.get_persistence_status()
-    persisted_policy = engine.get_persisted_window_policy()
-    persisted_mode = engine.get_persisted_profile()
-
-    if persisted_policy and (persisted_policy != "follow-profile"
-                             or engine.get_window_policy() != "follow-profile"):
-        print(f"📦 Restoring persisted window policy on startup: {persisted_policy}", flush=True)
-        engine.set_window_policy(persisted_policy, source="daemon-startup (persisted choice)")
-    elif persisted_status.get("enabled"):
-        engine.set_persistence(True, source="daemon-startup")
-
-    # Enforce active window policy on startup before restoring profile bindings
-    if engine.get_effective_window_mode() in ("floating", "scrolling"):
-        try:
-            engine._apply_window_policy(force=True)
-        except Exception as _e:
-            _debug(f"startup window-policy apply failed: {_e}")
-
-    if persisted_mode and persisted_mode != "omarchy":
-        restore_persisted_profile(engine)
-    elif persisted_mode == "omarchy":
-        engine._write_state("omarchy", 0, policy=engine.get_window_policy())
-    elif persisted_status.get("enabled"):
-        cur_mode = engine.get_state().get("mode") or "windows"
-        engine.set_persistence(True, profile=cur_mode)
-
-    # Restore persisted titlebars choice if set
-    persisted_titlebars = engine.get_persisted_titlebars()
-    if persisted_titlebars is not None:
-        try:
-            print(f"📦 Restoring persisted window titlebars on startup: {'enabled' if persisted_titlebars else 'disabled'}", flush=True)
-            engine.set_titlebars(persisted_titlebars, sync_persistence=False)
-        except Exception as _e:
-            _debug(f"startup titlebars apply failed: {_e}")
-
-    stop_event = threading.Event()
-    worker = threading.Thread(target=_watch_hyprland_socket2, args=(engine, stop_event), daemon=True)
-    worker.start()
-
-    restored = False
     def cleanup():
-        nonlocal restored
-        if not restored:
-            restored = True
-            stop_event.set()
-            try:
-                if PID_FILE.exists():
-                    PID_FILE.unlink()
-            except OSError:
-                pass  # best-effort cleanup
-            curr = engine.get_state().get("mode", "omarchy")
-            cur_app = engine._get_applied_window_mode()
-            if curr != "omarchy" or cur_app in ("floating", "scrolling") or engine._get_active_overlay():
-                # Do not sync persistence on shutdown: exit must not rewrite the last chosen profile.
-                engine.restore(sync_persistence=False)
-
-    def sig_handler(signum, frame):
-        print(f"\n🛑 Received signal {signum}. Restoring Hyprland keybindings...", flush=True)
-        cleanup()
-        print("✅ Restored successfully. Exiting cleanly.", flush=True)
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, sig_handler)
-    signal.signal(signal.SIGTERM, sig_handler)
-    signal.signal(signal.SIGHUP, sig_handler)
-    atexit.register(cleanup)
+        nonlocal cleaned
+        if cleaned:
+            return
+        cleaned = True
+        stop_event.set()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=5.0)
+        try:
+            engine.teardown()
+        except Exception as _e:
+            _debug(f"daemon teardown failed: {_e}")
+        try:
+            if paths.PID_FILE.exists():
+                paths.PID_FILE.unlink()
+        except OSError:
+            pass
+        try:
+            fcntl.flock(pid_fh.fileno(), fcntl.LOCK_UN)
+            pid_fh.close()
+        except OSError:
+            pass
 
     try:
+        for line in engine.migrate_retired_modes():
+            print(f"📦 Migrated retired mode: {line}", flush=True)
+
+        persisted_status = engine.get_persistence_status()
+        persisted_policy = engine.get_persisted_window_policy()
+        persisted_fsize = engine.get_persisted_floating_size()
+        persisted_mode = engine.get_persisted_profile()
+
+        if persisted_fsize and persisted_fsize != engine.get_floating_size():
+            print(f"📦 Restoring persisted floating size on startup: {persisted_fsize}", flush=True)
+            engine.set_floating_size(persisted_fsize, source="daemon-startup (persisted choice)", sync_persistence=False)
+
+        if persisted_policy and (
+            persisted_policy != "follow-profile" or engine.get_window_policy() != "follow-profile"
+        ):
+            print(f"📦 Restoring persisted window policy on startup: {persisted_policy}", flush=True)
+            engine.set_window_policy(persisted_policy, source="daemon-startup (persisted choice)")
+        elif persisted_status.get("enabled"):
+            engine.set_persistence(True, source="daemon-startup")
+
+        if engine.get_effective_window_mode() in ("floating", "scrolling"):
+            try:
+                engine._apply_window_policy(force=True)
+            except Exception as _e:
+                _debug(f"startup window-policy apply failed: {_e}")
+
+        if not stop_event.is_set():
+            if persisted_mode and persisted_mode != "omarchy":
+                restore_persisted_profile(engine, stop_event=stop_event)
+            elif persisted_mode == "omarchy":
+                engine._write_state("omarchy", 0, policy=engine.get_window_policy())
+                if wait_for_hyprland(timeout=30.0, stop_event=stop_event):
+                    engine.apply_fixed_bindings()
+            else:
+                if persisted_status.get("enabled"):
+                    cur_mode = engine.get_state().get("mode") or "windows"
+                    engine.set_persistence(True, profile=cur_mode)
+                if wait_for_hyprland(timeout=30.0, stop_event=stop_event):
+                    engine.apply_fixed_bindings()
+
+        persisted_titlebars = engine.get_persisted_titlebars()
+        if persisted_titlebars is not None and not stop_event.is_set():
+            try:
+                label = "enabled" if persisted_titlebars else "disabled"
+                print(f"📦 Restoring persisted window titlebars on startup: {label}", flush=True)
+                engine.set_titlebars(persisted_titlebars, sync_persistence=False)
+            except Exception as _e:
+                _debug(f"startup titlebars apply failed: {_e}")
+
+        if not stop_event.is_set():
+            worker = threading.Thread(target=_watch_hyprland_socket2, args=(engine, stop_event), daemon=True)
+            worker.start()
+
         while not stop_event.is_set():
-            time.sleep(1)
+            stop_event.wait(1.0)
     except KeyboardInterrupt:
-        sig_handler(signal.SIGINT, None)
+        stop_event.set()
+    finally:
+        print("\n🛑 Shutting down OmniPal Engine daemon; restoring Hyprland keybindings...", flush=True)
+        cleanup()
+        print("✅ Restored successfully. Exiting cleanly.", flush=True)

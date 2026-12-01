@@ -1,1 +1,3 @@
-../shared/qmldir
+OmniCli 1.0 OmniCli.qml
+OmniTheme 1.0 OmniTheme.qml
+OverlayWindow 1.0 OverlayWindow.qml

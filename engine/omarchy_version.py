@@ -17,8 +17,16 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 
-def _vtuple(v: str) -> Tuple[int, ...]:
-    return tuple(int(x) for x in re.findall(r"\d+", v)) or (0,)
+def _vtuple(v: str, width: int = 3) -> Tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", v)] or [0]
+    while len(nums) < width:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _vpad(a: Tuple[int, ...], b: Tuple[int, ...]) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    w = max(len(a), len(b), 3)
+    return a + (0,) * (w - len(a)), b + (0,) * (w - len(b))
 
 
 def _normalize(v: str) -> str:
@@ -29,20 +37,35 @@ def _normalize(v: str) -> str:
 def detect_omarchy_version() -> Optional[str]:
     override = os.environ.get("OMNIPAL_OMARCHY_VERSION", "").strip()
     if override:
+        if override.lower() == "dev" or override.lower().startswith("dev "):
+            return "dev"
         return _normalize(override)
-    if shutil.which("pacman"):
+    if shutil.which("omarchy-version"):
         try:
-            res = subprocess.run(["pacman", "-Q", "omarchy"], capture_output=True, text=True, timeout=10)
-            parts = res.stdout.split()
-            if res.returncode == 0 and len(parts) >= 2:
-                return _normalize(parts[1])
+            res = subprocess.run(["omarchy-version"], capture_output=True, text=True, timeout=5)
+            out = res.stdout.strip()
+            if res.returncode == 0 and out:
+                first = out.splitlines()[0].strip()
+                if first.lower() == "dev" or first.lower().startswith("dev ") or first.lower().startswith("dev("):
+                    return "dev"
+                if re.search(r"\d", first):
+                    return _normalize(first)
         except Exception:
             pass
+    if shutil.which("pacman"):
+        for pkg in ("omarchy-dev", "omarchy"):
+            try:
+                res = subprocess.run(["pacman", "-Q", pkg], capture_output=True, text=True, timeout=10)
+                parts = res.stdout.split()
+                if res.returncode == 0 and len(parts) >= 2:
+                    return _normalize(parts[1])
+            except Exception:
+                pass
     base = os.environ.get("OMARCHY_PATH") or str(Path.home() / ".local/share/omarchy")
     vf = Path(base) / "version"
     try:
-        line = vf.read_text(encoding="utf-8").strip().splitlines()[0]
-        if line.strip():
+        line = vf.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        if line and line != "4.0.0.alpha":
             return _normalize(line)
     except (OSError, IndexError):
         pass
@@ -58,7 +81,10 @@ def required_min_omarchy(root: Path) -> str:
             continue
         if v:
             vals.append(str(v))
-    return max(vals, key=_vtuple) if vals else "0"
+    if not vals:
+        return "0"
+    w = max((len(_vtuple(v)) for v in vals), default=3)
+    return max(vals, key=lambda v: _vtuple(v, width=w))
 
 
 def check_omarchy_version(root: Path) -> Dict[str, Optional[str]]:
@@ -66,10 +92,11 @@ def check_omarchy_version(root: Path) -> Dict[str, Optional[str]]:
     detected = detect_omarchy_version()
     if detected is None:
         status = "unknown"
-    elif _vtuple(detected) < _vtuple(minimum):
-        status = "too_old"
-    else:
+    elif detected == "dev":
         status = "ok"
+    else:
+        det_t, min_t = _vpad(_vtuple(detected), _vtuple(minimum))
+        status = "too_old" if det_t < min_t else "ok"
     return {"status": status, "detected": detected, "minimum": minimum}
 
 

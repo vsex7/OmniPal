@@ -11,6 +11,7 @@ Both live outside ~/.config/hypr (H-1) and never touch /usr/share/omarchy (H-6):
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -186,9 +187,16 @@ def insert_block(raw: str, block: str) -> str:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".omnipal-tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _state_path(config_dir: Optional[Path]) -> Path:
@@ -225,7 +233,7 @@ def menu_install(profiles: List[Dict[str, Any]], cli: str, path: Optional[Path] 
     prior = _read_state(sp)
     created = prior.get("created_file", False) if prior.get("path") == str(path) else not existed
     sp.parent.mkdir(parents=True, exist_ok=True)
-    sp.write_text(json.dumps({"path": str(path), "created_file": created}) + "\n", encoding="utf-8")
+    _atomic_write(sp, json.dumps({"path": str(path), "created_file": created}) + "\n")
     return {"path": str(path), "modes": [k for k in parsed if k.startswith(MENU_ROOT_ID + ".mode-")],
             "created_file": created}
 
@@ -241,7 +249,9 @@ def menu_installed(path: Optional[Path] = None) -> bool:
 def menu_uninstall(path: Optional[Path] = None, config_dir: Optional[Path] = None) -> Dict[str, Any]:
     sp = _state_path(config_dir)
     state = _read_state(sp)
-    path = path or (Path(state["path"]) if state.get("path") else menu_extension_path())
+    if path is None:
+        env_menu = os.environ.get("OMNIPAL_OMARCHY_MENU_FILE")
+        path = Path(env_menu) if env_menu else (Path(state["path"]) if state.get("path") else menu_extension_path())
     result = {"path": str(path), "removed_block": False, "removed_file": False}
     if path.exists():
         raw = path.read_text(encoding="utf-8")

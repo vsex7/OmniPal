@@ -81,15 +81,52 @@ class CliErrorPathTest(unittest.TestCase):
             self.assertEqual(json.loads(r.stdout)["window_policy"], "tiled", args)
 
 
+class TestUnfloatKeepsOwnSizeApps(unittest.TestCase):
+    """v1.9.0 delegates workspace floating/scrolling/tiled to Omarchy o.workspace_mode."""
+
+    def test_own_size_apps_and_workspace_mode_delegation(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            (t / "run").mkdir()
+            sock = t / "run" / "fake.sock2"
+            sock.touch()
+            env_patch = {
+                "HOME": str(t),
+                "XDG_CONFIG_HOME": str(t / "cfg"),
+                "XDG_RUNTIME_DIR": str(t / "run"),
+                "XDG_STATE_HOME": str(t / "state"),
+                "OMNIPAL_CONFIG_DIR": str(t / "cfg" / "omnipal"),
+                "OMNIPAL_RUN_DIR": str(t / "run" / "omnipal"),
+                "OMNIPAL_DRY_RUN": "1",
+            }
+            with mock.patch.dict(os.environ, env_patch):
+                from engine.omnipal import core as _core, paths as _paths
+                from engine.engine import OmniPalEngine
+                _paths._resolve_run_dir()
+                for app in ("scrcpy", "monologue", "omacut", "signed", "disktree"):
+                    self.assertTrue(OmniPalEngine.keeps_own_size(app), app)
+                self.assertFalse(hasattr(OmniPalEngine, "_float_existing_windows"))
+                self.assertFalse(hasattr(OmniPalEngine, "_unfloat_existing_windows"))
+                self.assertFalse(hasattr(OmniPalEngine, "_apply_golden_cascade_geometry"))
+
+                e = OmniPalEngine(PROJECT_ROOT, user_profiles_dir=t / "up")
+                evals = []
+                e._eval_lua = lambda code: evals.append(code) or True
+                e._eval_lua_strict = lambda code: evals.append(code) or True
+                e.get_active_workspace_info = lambda: {"id": 1}
+                e._current_workspace_layout = lambda ws_id: "dwindle"
+                e._default_workspace_layout = lambda: "dwindle"
+                with mock.patch.object(_core, "find_socket2_path", return_value=sock):
+                    self.assertTrue(e.set_window_policy("floating", sync_persistence=False))
+                    self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "floating" })' in c for c in evals))
+                    self.assertFalse((_paths.RUN_DIR / "floated_by_omnipal.json").exists())
+                    self.assertEqual(e._saved_workspace_layouts, {"1": "dwindle"})
+                    evals.clear()
+                    self.assertTrue(e.set_window_policy("tiled", sync_persistence=False))
+                    self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "dwindle" })' in c for c in evals))
+                    self.assertEqual(e._saved_workspace_layouts, {})
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-class TestUnfloatKeepsOwnSizeApps(unittest.TestCase):
-    def test_scrcpy_not_unfloated(self):
-        from engine.engine import OmniPalEngine
-        self.assertTrue(OmniPalEngine.keeps_own_size("scrcpy"))
-        src = (PROJECT_ROOT / "engine" / "omnipal" / "core.py").read_text(encoding="utf-8")
-        body = src[src.index("def _unfloat_existing_windows"):]
-        body = body[:body.index("to_unfloat.append")]
-        self.assertIn("keeps_own_size", body)

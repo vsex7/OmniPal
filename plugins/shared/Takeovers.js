@@ -12,7 +12,7 @@ var KEY_NAMES = {
   SPACE: "Space", RETURN: "Enter", ENTER: "Enter", ESCAPE: "Esc", ESC: "Esc",
   TAB: "Tab", SLASH: "/", LEFT: "Left", RIGHT: "Right", UP: "Up", DOWN: "Down",
   BACKSPACE: "Backspace", DELETE: "Delete", PRINT: "Print", COMMA: ",", PERIOD: ".",
-  MINUS: "-", EQUAL: "=", GRAVE: "`"
+  MINUS: "-", EQUAL: "=", GRAVE: "`", BRACKETLEFT: "[", BRACKETRIGHT: "]"
 };
 
 // "SUPER + SHIFT + SPACE" -> "Super+Shift+Space" (docs/GLOSSARY.md 按键写法)
@@ -37,7 +37,8 @@ function prettyCombo(combo) {
 }
 
 // What the native bind did: description first, dispatcher+arg as fallback.
-function nativeText(native) {
+function nativeText(native, lang) {
+  var isEn = (lang === "en");
   var list = Array.isArray(native) ? native : [];
   var out = [];
   for (var i = 0; i < list.length; i++) {
@@ -46,7 +47,7 @@ function nativeText(native) {
     if (!t) t = (String(n.dispatcher || "") + " " + String(n.arg || "")).trim();
     if (t && t !== "__lua" && out.indexOf(t) < 0) out.push(t);
   }
-  return out.length ? out.join("；") : "未命名的原生快捷键";
+  return out.length ? out.join(isEn ? "; " : "；") : (isEn ? "Unnamed native shortcut" : "未命名的原生快捷键");
 }
 
 function parseDoctor(raw) {
@@ -61,21 +62,26 @@ function parseDoctor(raw) {
 }
 
 // -> { status: "ok"|"empty"|"none"|"error"|"unknown", source, items: [{ combo, key, name, was, fixed }], hint }
-function forMode(doctor, mode) {
+function forMode(doctor, mode, lang) {
+  var isEn = (lang === "en");
   var d = parseDoctor(doctor);
   var res = { status: "unknown", source: "", items: [], hint: "" };
   if (!d || typeof d !== "object" || !d.takeovers || typeof d.takeovers !== "object") {
-    res.hint = "读不到接管信息（omni-profile doctor --json 没有 takeovers）。";
+    res.hint = isEn
+      ? "Takeover info unavailable (omni-profile doctor --json returned no takeovers)."
+      : "读不到接管信息（omni-profile doctor --json 没有 takeovers）。";
     return res;
   }
   var m = d.takeovers[String(mode || "")];
   if (!m || typeof m !== "object") {
-    res.hint = "没有这个模式的接管信息。";
+    res.hint = isEn
+      ? "No takeover info for this profile."
+      : "没有这个模式的接管信息。";
     return res;
   }
   if (m.error) {
     res.status = "error";
-    res.hint = "读取接管信息失败：" + String(m.error);
+    res.hint = (isEn ? "Failed to read takeover info: " : "读取接管信息失败：") + String(m.error);
     return res;
   }
   res.source = String(m.source || "");
@@ -87,16 +93,22 @@ function forMode(doctor, mode) {
       combo: prettyCombo(e.combo),
       key: String(e.combo),
       name: String(e.name || e.action || ""),
-      was: nativeText(e.native),
+      was: nativeText(e.native, lang),
       fixed: e.fixed === true
     });
   }
   if (res.source === "none") {
     res.status = "none";
-    res.hint = "读不到 Hyprland 当前的快捷键，暂时无法列出会接管哪些原生快捷键。";
+    res.hint = isEn
+      ? "Cannot read current Hyprland bindings; unable to list overridden native shortcuts."
+      : "读不到 Hyprland 当前的快捷键，暂时无法列出会接管哪些原生快捷键。";
   } else {
     res.status = res.items.length ? "ok" : "empty";
-    if (!res.items.length) res.hint = "不接管任何 Omarchy 原生快捷键。";
+    if (!res.items.length) {
+      res.hint = isEn
+        ? "Does not override any Omarchy native shortcuts."
+        : "不接管任何 Omarchy 原生快捷键。";
+    }
   }
   return res;
 }

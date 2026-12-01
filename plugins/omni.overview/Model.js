@@ -1,11 +1,10 @@
 // OmniPal Overview 数据模型与工具方法
-// 负责 Hyprland 窗口元数据解析、物理空间几何坐标计算、矢量线框装配与 Compositor 调度
+// 负责 Hyprland 窗口元数据解析、极坐标武器轮盘几何排布与模糊搜索过滤
 
 .pragma library
 
 function detectAppType(cls, title) {
   var c = (cls || "").toLowerCase()
-  var t = (title || "").toLowerCase()
 
   if (c.indexOf("code") !== -1 || c.indexOf("vsc") !== -1 || c.indexOf("zed") !== -1 ||
       c.indexOf("sublime") !== -1 || c.indexOf("nvim") !== -1 || c.indexOf("idea") !== -1 ||
@@ -90,12 +89,6 @@ function formatAppName(cls, title) {
   return c
 }
 
-// Native colour discipline: no per-app hues. Kept for API compatibility; the UI
-// colours items with Color.accent (selected) / Color.foreground (otherwise).
-function getAppCyberColor(cls, appType) {
-  return ""
-}
-
 function resolveIconName(cls, appType) {
   var c = (cls || "").toLowerCase()
   if (c.indexOf("code") !== -1) return "visual-studio-code"
@@ -130,18 +123,15 @@ function parseFetchOutput(rawText) {
   var activeAddress = ""
   var activeWsId = 1
   var clientsList = []
-  var workspacesList = []
   var monitorWidth = 2560
   var monitorHeight = 1440
 
   var actMatch = text.match(/<<<ACTIVE>>>([\s\S]*?)<<<CLIENTS>>>/)
   var cliMatch = text.match(/<<<CLIENTS>>>([\s\S]*?)<<<WORKSPACES>>>/)
-  var wsMatch = text.match(/<<<WORKSPACES>>>([\s\S]*?)<<<MONITORS>>>/)
   var monMatch = text.match(/<<<MONITORS>>>([\s\S]*)/)
 
   var rawActive = actMatch ? actMatch[1].trim() : ""
   var rawClients = cliMatch ? cliMatch[1].trim() : (text.indexOf("<<<CLIENTS>>>") !== -1 ? text.substring(text.indexOf("<<<CLIENTS>>>") + 13).trim() : text)
-  var rawWorkspaces = wsMatch ? wsMatch[1].trim() : ""
   var rawMonitors = monMatch ? monMatch[1].trim() : ""
 
   try {
@@ -150,23 +140,31 @@ function parseFetchOutput(rawText) {
     if (actObj.workspace && actObj.workspace.id !== undefined) {
       activeWsId = actObj.workspace.id
     }
-  } catch(e) {}
+  } catch (e) {}
 
   try {
     var monList = JSON.parse(rawMonitors || "[]")
     if (Array.isArray(monList) && monList.length > 0) {
-      if (monList[0].width && monList[0].height) {
-        monitorWidth = monList[0].width
-        monitorHeight = monList[0].height
-      }
+      var targetMon = null
       for (var m = 0; m < monList.length; m++) {
-        if (monList[m].focused && monList[m].activeWorkspace && monList[m].activeWorkspace.id !== undefined) {
-          activeWsId = monList[m].activeWorkspace.id
+        if (monList[m] && monList[m].focused === true) {
+          targetMon = monList[m]
           break
         }
       }
+      if (!targetMon) targetMon = monList[0]
+      if (targetMon) {
+        if (targetMon.width && targetMon.height) {
+          var scale = (targetMon.scale && targetMon.scale > 0) ? targetMon.scale : 1
+          monitorWidth = Math.round(targetMon.width / scale)
+          monitorHeight = Math.round(targetMon.height / scale)
+        }
+        if (targetMon.activeWorkspace && targetMon.activeWorkspace.id !== undefined) {
+          activeWsId = targetMon.activeWorkspace.id
+        }
+      }
     }
-  } catch(e) {}
+  } catch (e) {}
 
   try {
     var rawList = JSON.parse(rawClients || "[]")
@@ -227,9 +225,8 @@ function parseFetchOutput(rawText) {
         })
       }
     }
-  } catch(e) {}
+  } catch (e) {}
 
-  // 提取各工作区概览
   var wsMap = {}
   for (var k = 0; k < clientsList.length; k++) {
     var c = clientsList[k]
@@ -279,263 +276,42 @@ function filterWindows(windows, query) {
   })
 }
 
-// Omni HUD Deck 自适应黄金构图排布算法
-// 兼顾信息可读性、高密度极客质感与视觉对称平衡
-function calculateHudDeckLayout(windows, availW, availH, gap) {
-  if (!windows || windows.length === 0) return []
-  var n = windows.length
-  var g = (gap !== undefined) ? gap : 24
-  var wW = Math.max(600, availW)
-  var wH = Math.max(400, availH)
-
-  var rowDist = [1]
-  if (n === 1) {
-    rowDist = [1]
-  } else if (n === 2) {
-    rowDist = [2]
-  } else if (n === 3) {
-    rowDist = [3]
-  } else if (n === 4) {
-    rowDist = [2, 2]
-  } else if (n === 5 || n === 6) {
-    rowDist = [3, n - 3]
-  } else if (n === 7 || n === 8) {
-    rowDist = [4, n - 4]
+function computeWheelRadii(availW, availH) {
+  var w = (availW && availW > 0) ? availW : 1920
+  var h = (availH && availH > 0) ? availH : 1080
+  var minDim = Math.min(w, h)
+  // On screens narrower than 1400px, shrink wheel outer radius so right-hand BlackHole (~200px) never overlaps.
+  var rOuter = (w < 1400)
+    ? Math.max(210, Math.min(minDim * 0.34, w * 0.5 - 250))
+    : Math.max(280, Math.min(minDim * 0.36, 440))
+  if (w >= 1400 && w < 1680) {
+    rOuter = Math.round(rOuter * 0.88)
   } else {
-    var numRows = Math.min(3, Math.ceil(n / 3))
-    var base = Math.floor(n / numRows)
-    var rem = n % numRows
-    rowDist = []
-    for (var r = 0; r < numRows; r++) {
-      rowDist.push(base + (r < rem ? 1 : 0))
-    }
+    rOuter = Math.round(rOuter)
   }
-
-  var numRows = rowDist.length
-  var maxCols = 1
-  for (var i = 0; i < rowDist.length; i++) {
-    if (rowDist[i] > maxCols) maxCols = rowDist[i]
+  var rInner = Math.max(130, Math.min(Math.round(rOuter * 0.50), 220))
+  var rOuterHover = rOuter + Math.max(18, Math.round(rOuter * 0.068))
+  return {
+    rInner: rInner,
+    rOuter: rOuter,
+    rOuterHover: rOuterHover,
+    midRadius: Math.round((rInner + rOuter) / 2)
   }
-
-  var totalRowGaps = (numRows - 1) * g
-  var cellH = (wH - totalRowGaps) / numRows
-  var totalColGaps = (maxCols - 1) * g
-  var maxColW = (wW - totalColGaps) / maxCols
-
-  // Bento Box 黄金长宽比限制 (宽:高 ≈ 1.8:1)
-  if (n === 1) {
-    maxColW = Math.min(maxColW * 0.50, 560)
-    cellH = Math.min(cellH * 0.50, Math.round(maxColW / 1.85))
-  } else if (n === 2) {
-    maxColW = Math.min(maxColW * 0.75, 480)
-    cellH = Math.min(cellH * 0.65, Math.round(maxColW / 1.85))
-  } else if (n <= 4) {
-    maxColW = Math.min(maxColW * 0.88, 440)
-    cellH = Math.min(cellH * 0.75, Math.round(maxColW / 1.85))
-  } else {
-    maxColW = Math.min(maxColW, 400)
-    cellH = Math.min(cellH, Math.round(maxColW / 1.85))
-  }
-
-  var totalGridH = numRows * cellH + totalRowGaps
-  var stageStartY = Math.max(0, (wH - totalGridH) / 2)
-
-  var results = []
-  var winIdx = 0
-
-  for (var rIdx = 0; rIdx < numRows; rIdx++) {
-    var colsInRow = rowDist[rIdx]
-    var rowCards = []
-
-    for (var cIdx = 0; cIdx < colsInRow; cIdx++) {
-      if (winIdx >= n) break
-      var win = windows[winIdx]
-      winIdx++
-
-      var cardW = maxColW
-      var cardH = cellH
-
-      rowCards.push({
-        win: win,
-        w: Math.round(cardW),
-        h: Math.round(cardH)
-      })
-    }
-
-    var totalRowWidth = 0
-    for (var k = 0; k < rowCards.length; k++) {
-      totalRowWidth += rowCards[k].w
-    }
-    totalRowWidth += (rowCards.length - 1) * g
-
-    var currX = Math.max(0, (wW - totalRowWidth) / 2)
-    var currY = stageStartY + rIdx * (cellH + g)
-
-    for (var j = 0; j < rowCards.length; j++) {
-      var item = rowCards[j]
-      var cardY = currY + (cellH - item.h) / 2
-
-      var copy = {}
-      for (var prop in item.win) {
-        copy[prop] = item.win[prop]
-      }
-      copy.targetX = Math.round(currX)
-      copy.targetY = Math.round(cardY)
-      copy.targetWidth = Math.round(item.w)
-      copy.targetHeight = Math.round(item.h)
-
-      results.push(copy)
-      currX += item.w + g
-    }
-  }
-
-  return results
 }
-
-// 兼容别名
-function calculateNaturalExposeLayout(windows, availW, availH, gap) {
-  return calculateHudDeckLayout(windows, availW, availH, gap)
-}
-
-
-
-// Radial Cyber Nexus 360° 极坐标全息扇区星盘几何算法
-function calculateRadialNexusLayout(windows, availW, availH) {
-  if (!windows || windows.length === 0) return []
-  var n = windows.length
-  var cx = availW / 2
-  var cy = availH / 2
-
-  var results = []
-  if (n === 1) {
-    var win = windows[0]
-    var copy = {}
-    for (var p in win) copy[p] = win[p]
-    copy.targetWidth = 460
-    copy.targetHeight = 240
-    copy.targetX = Math.round(cx - copy.targetWidth / 2)
-    copy.targetY = Math.round(cy - copy.targetHeight / 2)
-    copy.startAngle = -Math.PI / 2 - Math.PI / 3
-    copy.endAngle = -Math.PI / 2 + Math.PI / 3
-    copy.midAngle = -Math.PI / 2
-    copy.cyberColor = getAppCyberColor(win.class, win.appType)
-    copy.shortcutKey = "1"
-    results.push(copy)
-    return results
-  }
-
-  // 计算屏幕自适应的内外环半径
-  var minDim = Math.min(availW, availH)
-  var rInner = Math.max(220, Math.min(minDim * 0.23, 290))
-  var rOuter = Math.max(340, Math.min(minDim * 0.38, 470))
-  var rOuterHover = rOuter + 36
-
-  var gap = (n <= 3) ? 0.10 : (n <= 6 ? 0.08 : 0.05)
-  var step = (2 * Math.PI) / n
-  var bladeSpan = step - gap
-  var startBase = -Math.PI / 2
-
-  for (var i = 0; i < n; i++) {
-    var item = windows[i]
-    var startA = startBase + i * step + gap / 2
-    var endA = startA + bladeSpan
-    var midA = (startA + endA) / 2
-    var midR = (rInner + rOuter) / 2
-
-    var copy = {}
-    for (var prop in item) copy[prop] = item[prop]
-
-    copy.index = i
-    copy.startAngle = startA
-    copy.endAngle = endA
-    copy.midAngle = midA
-    copy.rInner = rInner
-    copy.rOuter = rOuter
-    copy.rOuterHover = rOuterHover
-    copy.midRadius = midR
-    copy.cx = cx
-    copy.cy = cy
-
-    // 扇区中心视觉锚点坐标 (用于放置图标与排版)
-    copy.anchorX = Math.round(cx + midR * Math.cos(midA))
-    copy.anchorY = Math.round(cy + midR * Math.sin(midA))
-    copy.angleDeg = Math.round(midA * 180 / Math.PI)
-    copy.cyberColor = getAppCyberColor(item.class, item.appType)
-    copy.shortcutKey = (i < 9) ? String(i + 1) : ""
-
-    results.push(copy)
-  }
-
-  return results
-}
-function calculateRadialNexusLayout_old(windows, availW, availH) {
-  if (!windows || windows.length === 0) return []
-  var n = windows.length
-  var cx = availW / 2
-  var cy = availH / 2
-
-  var results = []
-  if (n === 1) {
-    var win = windows[0]
-    var copy = {}
-    for (var p in win) copy[p] = win[p]
-    copy.targetWidth = 420
-    copy.targetHeight = 220
-    copy.targetX = Math.round(cx - copy.targetWidth / 2)
-    copy.targetY = Math.round(cy - copy.targetHeight / 2)
-    copy.angleDeg = 0
-    copy.cyberColor = getAppCyberColor(win.class, win.appType)
-    copy.shortcutKey = "1"
-    results.push(copy)
-    return results
-  }
-
-  // 环形星盘半径 (适中尺寸，留出中心全息核心与外部呼吸空间)
-  var minDim = Math.min(availW, availH)
-  var radius = Math.max(260, Math.min(minDim * 0.35, 420))
-  var cardW = Math.min(340, Math.max(260, minDim * 0.26))
-  var cardH = 140
-
-  // 12 点钟方向作为起点 (-PI / 2)
-  var startAngle = -Math.PI / 2
-
-  for (var i = 0; i < n; i++) {
-    var item = windows[i]
-    var angle = startAngle + (i / n) * 2 * Math.PI
-    var angleDeg = (angle * 180 / Math.PI)
-
-    var cardCenterX = cx + radius * Math.cos(angle)
-    var cardCenterY = cy + radius * Math.sin(angle)
-
-    var copy = {}
-    for (var prop in item) copy[prop] = item[prop]
-
-    copy.targetX = Math.round(cardCenterX - cardW / 2)
-    copy.targetY = Math.round(cardCenterY - cardH / 2)
-    copy.targetWidth = Math.round(cardW)
-    copy.targetHeight = Math.round(cardH)
-    copy.angleRad = angle
-    copy.angleDeg = Math.round(angleDeg)
-    copy.cyberColor = getAppCyberColor(item.class, item.appType)
-    copy.shortcutKey = (i < 9) ? String(i + 1) : ""
-    copy.cardCenterX = cardCenterX
-    copy.cardCenterY = cardCenterY
-
-    results.push(copy)
-  }
-
-  return results
-}
-
-
-
 
 // GTA V 经典战术武器轮盘排布算法 (纯真实窗口动态等分，0 虚假占位符)
 function calculateGtaWheelLayout(windows, availW, availH) {
   if (!windows || windows.length === 0) return []
   var n = windows.length
-  var cx = availW / 2
-  var cy = availH / 2
+  var w = (availW && availW > 0) ? availW : 1920
+  var h = (availH && availH > 0) ? availH : 1080
+  var cx = w / 2
+  var cy = h / 2
+  var radii = computeWheelRadii(w, h)
+  var rInner = radii.rInner
+  var rOuter = radii.rOuter
+  var rOuterHover = radii.rOuterHover
+  var midR = radii.midRadius
 
   var results = []
   if (n === 1) {
@@ -546,67 +322,59 @@ function calculateGtaWheelLayout(windows, availW, availH) {
     copy.startAngle = 0
     copy.endAngle = 2 * Math.PI
     copy.midAngle = -Math.PI / 2
-    copy.rInner = 220
-    copy.rOuter = 440
-    copy.rOuterHover = 465
-    copy.midRadius = 330
-    copy.cx = cx
-    copy.cy = cy
-    copy.anchorX = cx
-    copy.anchorY = cy - 330
-    copy.shortcutKey = "1"
-    copy.activeName = (win.appName || "APP").toUpperCase()
-    copy.hasWindow = true
-    results.push(copy)
-    return results
-  }
-
-  var minDim = Math.min(availW, availH)
-  var rInner = Math.max(180, Math.min(minDim * 0.20, 240))
-  var rOuter = Math.max(320, Math.min(minDim * 0.36, 440))
-  if (availW < 1680) {
-    rInner = Math.round(rInner * 0.88)
-    rOuter = Math.round(rOuter * 0.88)
-  }
-  var rOuterHover = rOuter + 30
-
-  var gap = (n <= 2) ? 0.06 : (n <= 4 ? 0.045 : 0.035)
-  var step = (2 * Math.PI) / n
-  var wedgeSpan = step - gap
-  // 槽位 0 始终位于 12 点钟正上方
-  var startBase = -Math.PI / 2 - (step / 2)
-  var cardScale = (n > 8) ? Math.max(0.65, 8.0 / n) : 1.0
-
-  for (var i = 0; i < n; i++) {
-    var item = windows[i]
-    var startA = startBase + i * step + gap / 2
-    var endA = startA + wedgeSpan
-    var midA = (startA + endA) / 2
-    var midR = (rInner + rOuter) / 2
-
-    var copy = {}
-    for (var prop in item) copy[prop] = item[prop]
-
-    copy.index = i
-    copy.hasWindow = true
-    copy.startAngle = startA
-    copy.endAngle = endA
-    copy.midAngle = midA
     copy.rInner = rInner
     copy.rOuter = rOuter
     copy.rOuterHover = rOuterHover
     copy.midRadius = midR
     copy.cx = cx
     copy.cy = cy
-
-    copy.anchorX = Math.round(cx + midR * Math.cos(midA))
-    copy.anchorY = Math.round(cy + midR * Math.sin(midA))
-    copy.angleDeg = Math.round(midA * 180 / Math.PI)
-    copy.shortcutKey = (i < 9) ? String(i + 1) : ""
-    copy.activeName = (item.appName || "WINDOW").toUpperCase()
-    copy.cardScale = cardScale
-
+    copy.anchorX = cx
+    copy.anchorY = cy - midR
+    copy.shortcutKey = "1"
+    copy.activeName = (win.appName || "APP").toUpperCase()
+    copy.hasWindow = true
+    copy.cardScale = (w < 1400) ? 0.85 : 1.0
     results.push(copy)
+    return results
+  }
+
+  var gap = (n <= 2) ? 0.06 : (n <= 4 ? 0.045 : 0.035)
+  var step = (2 * Math.PI) / n
+  var wedgeSpan = step - gap
+  // 槽位 0 始终位于 12 点钟正上方
+  var startBase = -Math.PI / 2 - (step / 2)
+  var baseScale = (w < 1400) ? 0.85 : 1.0
+  var cardScale = baseScale * ((n > 8) ? Math.max(0.65, 8.0 / n) : 1.0)
+
+  for (var i = 0; i < n; i++) {
+    var item = windows[i]
+    var startA = startBase + i * step + gap / 2
+    var endA = startA + wedgeSpan
+    var midA = (startA + endA) / 2
+
+    var rowCopy = {}
+    for (var prop in item) rowCopy[prop] = item[prop]
+
+    rowCopy.index = i
+    rowCopy.hasWindow = true
+    rowCopy.startAngle = startA
+    rowCopy.endAngle = endA
+    rowCopy.midAngle = midA
+    rowCopy.rInner = rInner
+    rowCopy.rOuter = rOuter
+    rowCopy.rOuterHover = rOuterHover
+    rowCopy.midRadius = midR
+    rowCopy.cx = cx
+    rowCopy.cy = cy
+
+    rowCopy.anchorX = Math.round(cx + midR * Math.cos(midA))
+    rowCopy.anchorY = Math.round(cy + midR * Math.sin(midA))
+    rowCopy.angleDeg = Math.round(midA * 180 / Math.PI)
+    rowCopy.shortcutKey = (i < 9) ? String(i + 1) : ""
+    rowCopy.activeName = (item.appName || "WINDOW").toUpperCase()
+    rowCopy.cardScale = cardScale
+
+    results.push(rowCopy)
   }
 
   return results
