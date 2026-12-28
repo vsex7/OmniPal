@@ -1,11 +1,15 @@
 import QtQuick.tooling 1.2
 Module {
   Component {
+    file: "hy"; name: "QsHyprObjectModel"; accessSemantics: "reference"; prototype: "QObject"
+    Property { name: "values"; type: "QVariantList"; isReadonly: true }
+  }
+  Component {
     file: "hy"; name: "QsHyprland"; accessSemantics: "reference"; prototype: "QObject"
     exports: ["Quickshell.Hyprland/Hyprland 1.0"]; isCreatable: false; isSingleton: true; exportMetaObjectRevisions: [256]
-    Property { name: "monitors"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "workspaces"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "toplevels"; type: "QObject"; isPointer: true; isReadonly: true }
+    Property { name: "monitors"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
+    Property { name: "workspaces"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
+    Property { name: "toplevels"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
     Property { name: "focusedMonitor"; type: "QObject"; isPointer: true; isReadonly: true }
     Property { name: "focusedWorkspace"; type: "QObject"; isPointer: true; isReadonly: true }
     Signal { name: "rawEvent"; Parameter { name: "event"; type: "QObject"; isPointer: true } }

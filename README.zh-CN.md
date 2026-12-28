@@ -6,7 +6,11 @@
 
 把 Windows / macOS 的桌面习惯一键带到 Omarchy（Hyprland）：快捷键覆写只在运行时内存生效，不碰你现有的 Hyprland 配置；偏好与工作区布局同步完全可逆，随时一键还原或彻底卸载。外加当前工作区放射轮盘概览、Windows 11 风格可视化窗口贴靠、无标题栏 `48px` 梯田外侧图标胶囊（`omni.cascade-badges`）、Omarchy 4.5+ / 4.6 原生 Dock 协同与设置中心。
 
-<p align="center"><img src="docs/assets/demo.gif" alt="演示：切换模式与窗口贴靠（示意动画）" width="80%"></p>
+<p align="center"><img src="docs/assets/demo-cascade.gif" alt="演示：48px 浮动梯田与 omni.cascade-badges 外侧程序图标" width="85%"></p>
+<p align="center"><em>48px 无标题栏浮动梯田 + <code>omni.cascade-badges</code>：点击任意外侧图标直接置顶切窗，鼠标原地不跳转。</em></p>
+
+<p align="center"><img src="docs/assets/demo-snap.gif" alt="演示：Win11 风格贴靠布局选择器与一键梯田" width="85%"></p>
+<p align="center"><em>Win11 风格贴靠布局选择器（<code>Win+Z</code>）与一键工作区梯田（<code>omni-profile snap cascade</code>）。</em></p>
 
 ## 安装
 

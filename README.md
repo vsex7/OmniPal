@@ -8,7 +8,11 @@ Bring **Windows 11** and **macOS** muscle memory to **Omarchy** (Hyprland + Quic
 
 Includes a Windows 11-style **Snap Layouts** picker with an undo stack, a zero-screenshot **radial window overview**, **48px terraced floating cascades** with frameless **`omni.cascade-badges`** app-icon pills, per-app auto-switching rules, and native Omarchy 4.5+ / 4.6 Dock & titlebar integration.
 
-<p align="center"><img src="docs/assets/demo.gif" alt="Demo: mode hot-switching and window snapping" width="80%"></p>
+<p align="center"><img src="docs/assets/demo-cascade.gif" alt="Demo: 48px floating cascade and omni.cascade-badges app icons" width="85%"></p>
+<p align="center"><em>48px frameless floating cascade with <code>omni.cascade-badges</code> — click any app icon to focus &amp; raise without warping the cursor.</em></p>
+
+<p align="center"><img src="docs/assets/demo-snap.gif" alt="Demo: Win11 Snap Layouts picker and one-click workspace cascade" width="85%"></p>
+<p align="center"><em>Win11-style Snap Layouts picker (<code>Win+Z</code>) and one-click workspace cascade (<code>omni-profile snap cascade</code>).</em></p>
 
 ## Why OmniPal?
 
