@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "omni.cascade-badges",
+  "name": "OmniPal Cascade Badges",
+  "version": "2.0.0",
+  "minOmarchy": "4.5.0",
+  "author": "OmniPal",
+  "license": "MIT",
+  "description": "在浮动梯田窗口右上角外侧显示程序图标标签，支持点击直接聚焦切窗。",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "CascadeBadges.qml"
+  }
+}

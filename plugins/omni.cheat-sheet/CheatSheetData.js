@@ -7,10 +7,6 @@
 // schema/actions.json). This file deliberately contains NO keybindings:
 // AGENTS.md 铁律 3 keeps the shortcut truth in schema/ + profiles/.
 //
-// The keycap tables below are cosmetic DISPLAY transforms only: they relabel
-// modifier tokens the engine already emitted (SUPER -> ⌘ in mac mode). They
-// never enumerate combos, so a new binding surfaces in the HUD untouched.
-//
 // CATEGORY_LABELS is cosmetic display metadata only. A category that is not
 // listed renders with its raw schema id, so adding a new category to
 // schema/actions.json surfaces in the HUD without a plugin change.
@@ -29,8 +25,23 @@ var CATEGORY_LABELS = {
   other: "其他"
 };
 
-function categoryLabel(category) {
+var CATEGORY_LABELS_EN = {
+  window: "Window Management",
+  snap: "Window Snapping",
+  navigation: "Workspaces & Navigation",
+  launcher: "Launcher",
+  apps: "System Apps",
+  app: "App Shortcut Forwarding",
+  tools: "Tools",
+  system: "Session & System",
+  omarchy: "Omarchy Native & Agents",
+  omnipal: "OmniPal Fixed Shortcuts (All Modes)",
+  other: "Other"
+};
+
+function categoryLabel(category, lang) {
   var id = String(category || "other");
+  if (lang === "en" && CATEGORY_LABELS_EN[id] !== undefined) return CATEGORY_LABELS_EN[id];
   return CATEGORY_LABELS[id] !== undefined ? CATEGORY_LABELS[id] : id;
 }
 
@@ -39,7 +50,7 @@ function categoryLabel(category) {
 //
 // Group order follows first appearance, i.e. the order of the active profile's
 // bindings. Sorting here would silently override the profile author's intent.
-function groupByCategory(rows) {
+function groupByCategory(rows, lang) {
   var out = [];
   var index = {};
   if (!rows || !rows.length) return out;
@@ -50,7 +61,7 @@ function groupByCategory(rows) {
     var id = String(row.category || "other");
     var group = index[id];
     if (!group) {
-      group = { id: id, label: categoryLabel(id), items: [] };
+      group = { id: id, label: categoryLabel(id, lang), items: [] };
       index[id] = group;
       out.push(group);
     }
@@ -64,9 +75,6 @@ function groupByCategory(rows) {
 }
 
 // "SUPER + SHIFT + S" -> ["SUPER", "SHIFT", "S"] for one chip per key.
-// A merged row lists several combos as "A / B"; the "/" becomes a separator
-// chip. Engine-side formatting owns the separators; a lone "+" (or any combo
-// that degrades to nothing) falls back to the raw string so nothing disappears.
 function splitCombo(key) {
   var raw = String(key || "");
   var out = [];
@@ -96,8 +104,6 @@ function contentHeight(groups, rowHeight, headerHeight, groupGap) {
 
 // ------------------------------------------------------------- keycaps ---
 
-// Canonical modifier name for a raw token ("MOD4"/"Win"/"CMD" -> "super").
-// Empty string when the part is not a modifier.
 var MODIFIER_ALIASES = {
   SUPER: "super", MOD4: "super", WIN: "super", META: "super",
   CMD: "super", COMMAND: "super",
@@ -111,18 +117,16 @@ function partModifier(part) {
   return MODIFIER_ALIASES[up] !== undefined ? MODIFIER_ALIASES[up] : "";
 }
 
-// Non-modifier tokens shared by every mode (engine emits `comma`, `slash`, …).
 var SHARED_KEY_LABELS = {
   RETURN: "↵", ENTER: "↵", ESCAPE: "Esc", ESC: "Esc",
   BACKSPACE: "⌫", DELETE: "Del", TAB: "⇥", SPACE: "␣",
   UP: "↑", DOWN: "↓", LEFT: "←", RIGHT: "→",
   COMMA: ",", PERIOD: ".", SLASH: "/", SEMICOLON: ";", APOSTROPHE: "'",
   MINUS: "-", EQUAL: "=", BACKSLASH: "\\", GRAVE: "`",
+  BRACKETLEFT: "[", BRACKETRIGHT: "]",
   PRINT: "PrtSc", PAUSE: "Pause", CAPS_LOCK: "Caps"
 };
 
-// Per-mode native keycap relabeling. Anything unlisted falls through to the
-// raw token, so unknown keys never vanish from the sheet.
 var KEYCAP_MAC = {
   SUPER: "⌘", MOD4: "⌘", WIN: "⌘", META: "⌘", CMD: "⌘", COMMAND: "⌘",
   ALT: "⌥", OPTION: "⌥", MOD1: "⌥",
@@ -153,7 +157,6 @@ var KEYCAP_GENERIC = {
   UP: "↑", DOWN: "↓", LEFT: "←", RIGHT: "→"
 };
 
-// One raw key token -> physical keycap label for the given profile mode.
 function formatKeyCap(part, mode) {
   var raw = String(part || "").trim();
   if (!raw) return "";
@@ -162,23 +165,97 @@ function formatKeyCap(part, mode) {
   var table = m === "mac" ? KEYCAP_MAC : (m === "windows" ? KEYCAP_WINDOWS : KEYCAP_GENERIC);
   if (table[up] !== undefined) return table[up];
   if (SHARED_KEY_LABELS[up] !== undefined) return SHARED_KEY_LABELS[up];
-  if (up.length <= 2 && up >= "A" && up !== "") return up; // single letters / F4-style: keep raw caps
+  if (up.length <= 2 && up >= "A" && up !== "") return up;
   return raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
 }
 
-// Does the combo contain at least one modifier that is currently held?
-// pressedModifiers: { super:bool, alt:bool, ctrl:bool, shift:bool } (or an
-// array of lowercase modifier names). False when nothing is pressed.
-function isModifierActive(keyCombo, pressedModifiers) {
-  if (!pressedModifiers) return false;
-  var pressed = [];
-  if (Array.isArray(pressedModifiers)) {
-    pressed = pressedModifiers;
-  } else {
-    for (var k in pressedModifiers) {
-      if (pressedModifiers[k]) pressed.push(String(k).toLowerCase());
+var KEY_SEARCH_ALIASES = {
+  SUPER: "super win cmd command meta ⌘ ⊞",
+  MOD4: "super win cmd command meta ⌘ ⊞",
+  WIN: "super win cmd command meta ⌘ ⊞",
+  META: "super win cmd command meta ⌘ ⊞",
+  CMD: "super win cmd command meta ⌘ ⊞",
+  COMMAND: "super win cmd command meta ⌘ ⊞",
+  ALT: "alt option opt ⌥",
+  OPTION: "alt option opt ⌥",
+  MOD1: "alt option opt ⌥",
+  CTRL: "ctrl control ⌃",
+  CONTROL: "ctrl control ⌃",
+  SHIFT: "shift ⇧",
+  RETURN: "return enter ↵",
+  ENTER: "return enter ↵",
+  ESCAPE: "escape esc ⎋",
+  ESC: "escape esc ⎋",
+  BACKSPACE: "backspace bs ⌫",
+  DELETE: "delete del ⌦",
+  TAB: "tab ⇥",
+  SPACE: "space ␣",
+  UP: "up ↑",
+  DOWN: "down ↓",
+  LEFT: "left ←",
+  RIGHT: "right →",
+  COMMA: "comma ,",
+  PERIOD: "period .",
+  SLASH: "slash /",
+  SEMICOLON: "semicolon ;",
+  APOSTROPHE: "apostrophe '",
+  MINUS: "minus -",
+  EQUAL: "equal =",
+  BACKSLASH: "backslash \\",
+  GRAVE: "grave `",
+  PRINT: "print prtsc prtscr",
+  PAUSE: "pause",
+  CAPS_LOCK: "caps capslock"
+};
+
+function modeDisplayName(mode, lang) {
+  var m = String(mode || "").toLowerCase();
+  if (m === "windows") return "Windows 11";
+  if (m === "mac") return "macOS";
+  if (m === "omarchy") return lang === "en" ? "Omarchy Native" : "Omarchy 原生";
+  return String(mode || "");
+}
+
+function searchableKeyText(keyCombo, mode) {
+  var raw = String(keyCombo || "").trim();
+  if (!raw) return "";
+  var tokens = [raw];
+  var parts = splitCombo(raw);
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    if (!p || p === "/") continue;
+    var up = p.toUpperCase();
+    if (KEY_SEARCH_ALIASES[up] !== undefined) tokens.push(KEY_SEARCH_ALIASES[up]);
+    if (mode) {
+      tokens.push(formatKeyCap(p, mode));
+    } else {
+      tokens.push(formatKeyCap(p, "windows"));
+      tokens.push(formatKeyCap(p, "mac"));
+      tokens.push(formatKeyCap(p, "omarchy"));
     }
   }
+  return tokens.join(" ").toLowerCase();
+}
+
+function _pressedModList(pressedModifiers) {
+  if (!pressedModifiers) return [];
+  if (Array.isArray(pressedModifiers)) {
+    var arr = [];
+    for (var i = 0; i < pressedModifiers.length; i++) {
+      var v = String(pressedModifiers[i] || "").toLowerCase();
+      if (v) arr.push(v);
+    }
+    return arr;
+  }
+  var out = [];
+  for (var k in pressedModifiers) {
+    if (pressedModifiers[k]) out.push(String(k).toLowerCase());
+  }
+  return out;
+}
+
+function isModifierActive(keyCombo, pressedModifiers) {
+  var pressed = _pressedModList(pressedModifiers);
   if (!pressed.length) return false;
   var parts = splitCombo(keyCombo);
   for (var i = 0; i < parts.length; i++) {
@@ -188,12 +265,34 @@ function isModifierActive(keyCombo, pressedModifiers) {
   return false;
 }
 
+// True when at least one combo alternative ("A / B") uses EVERY pressed modifier.
+function matchesComboModifiers(keyCombo, pressedModifiers) {
+  var pressed = _pressedModList(pressedModifiers);
+  if (!pressed.length) return false;
+  var groups = splitComboGroups(keyCombo);
+  for (var gi = 0; gi < groups.length; gi++) {
+    var comboMods = {};
+    var parts = groups[gi];
+    for (var i = 0; i < parts.length; i++) {
+      var mod = partModifier(parts[i]);
+      if (mod) comboMods[mod] = true;
+    }
+    var allHit = true;
+    for (var pi = 0; pi < pressed.length; pi++) {
+      if (!comboMods[pressed[pi]]) {
+        allHit = false;
+        break;
+      }
+    }
+    if (allHit) return true;
+  }
+  return false;
+}
+
 // ------------------------------------------------------- category filter ---
 
-// All categories present in the rows, first-appearance order, each with a
-// count, prefixed by a synthetic "all" entry: [{id:"all",label:"全部",count:N}, …]
-function extractCategories(rows) {
-  var out = [{ id: "all", label: "全部", count: 0 }];
+function extractCategories(rows, lang) {
+  var out = [{ id: "all", label: lang === "en" ? "All" : "全部", count: 0 }];
   if (!rows || !rows.length) return out;
   out[0].count = rows.length;
   var index = {};
@@ -203,7 +302,7 @@ function extractCategories(rows) {
     var id = String(row.category || "other");
     if (index[id] === undefined) {
       index[id] = out.length;
-      out.push({ id: id, label: categoryLabel(id), count: 1 });
+      out.push({ id: id, label: categoryLabel(id, lang), count: 1 });
     } else {
       out[index[id]].count += 1;
     }
@@ -211,9 +310,6 @@ function extractCategories(rows) {
   return out;
 }
 
-// Precise filtering by BOTH the free-text query and the selected category
-// pill. "all" (or empty) skips the category constraint; empty query skips
-// the text constraint.
 function filterRows(rawRows, query, selectedCategory) {
   var rows = rawRows || [];
   var q = String(query || "").trim().toLowerCase();
@@ -224,7 +320,7 @@ function filterRows(rawRows, query, selectedCategory) {
     if (!row) continue;
     if (cat !== "all" && String(row.category || "other") !== cat) continue;
     if (q !== "") {
-      var k = String(row.key || "").toLowerCase();
+      var k = searchableKeyText(row.key, "");
       var n = String(row.name || "").toLowerCase();
       var d = String(row.description || "").toLowerCase();
       if (k.indexOf(q) === -1 && n.indexOf(q) === -1 && d.indexOf(q) === -1) continue;
@@ -234,8 +330,6 @@ function filterRows(rawRows, query, selectedCategory) {
   return out;
 }
 
-// Escapes text for Qt StyledText, then wraps every case-insensitive match of
-// query in a bold, colored span. Empty query returns the escaped text.
 function escapeStyled(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
@@ -256,4 +350,145 @@ function highlightMatches(text, query, color) {
     pos = hit + q.length;
   }
   return out + escapeStyled(src.substring(pos));
+}
+
+// ------------------------------------------------ multi-mode matrix table ---
+
+function splitComboGroups(key) {
+  var raw = String(key || "").trim();
+  if (!raw) return [];
+  var groups = raw.split("/");
+  var out = [];
+  for (var gi = 0; gi < groups.length; gi++) {
+    var parts = groups[gi].split("+");
+    var combo = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i].trim();
+      if (part) combo.push(part);
+    }
+    if (combo.length) out.push(combo);
+  }
+  return out;
+}
+
+function modeKeyForRow(row, mode) {
+  if (!row) return "";
+  var m = String(mode || "").toLowerCase();
+  if (m === "windows") return String(row.winKey || "");
+  if (m === "mac") return String(row.macKey || "");
+  if (m === "omarchy") return String(row.omaKey || "");
+  return "";
+}
+
+function isMatrixRowModifierActive(row, pressedModifiers, activeMode) {
+  if (!row || !pressedModifiers) return false;
+  var m = String(activeMode || "").toLowerCase();
+  if (m === "windows" || m === "mac" || m === "omarchy") {
+    return matchesComboModifiers(modeKeyForRow(row, m), pressedModifiers);
+  }
+  return matchesComboModifiers(row.winKey, pressedModifiers)
+    || matchesComboModifiers(row.macKey, pressedModifiers)
+    || matchesComboModifiers(row.omaKey, pressedModifiers);
+}
+
+function _matrixMergeKey(row) {
+  var act = String(row.action || "");
+  if (!act || act === "forward_shortcut") return act + "\0" + String(row.name || "");
+  return act;
+}
+
+function _mergeMatrixEntries(winRows, macRows, omaRows) {
+  var entries = [];
+  var byKey = {};
+
+  function ingest(rows, field) {
+    var list = rows || [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      if (!r) continue;
+      var mk = _matrixMergeKey(r);
+      var item = byKey[mk];
+      if (!item) {
+        item = {
+          action: String(r.action || ""),
+          name: String(r.name || ""),
+          description: String(r.description || ""),
+          category: String(r.category || "other"),
+          fixed: r.fixed === true,
+          fixedKey: String(r.fixed_key || ""),
+          winKey: "",
+          macKey: "",
+          omaKey: ""
+        };
+        byKey[mk] = item;
+        entries.push(item);
+      } else {
+        if (!item.name && r.name) item.name = String(r.name);
+        if (!item.description && r.description) item.description = String(r.description);
+        if (r.fixed === true) {
+          item.fixed = true;
+          if (r.fixed_key) item.fixedKey = String(r.fixed_key);
+        }
+      }
+      if (r.key) item[field] = String(r.key);
+    }
+  }
+
+  ingest(winRows, "winKey");
+  ingest(macRows, "macKey");
+  ingest(omaRows, "omaKey");
+  return entries;
+}
+
+function extractMatrixCategories(winRows, macRows, omaRows, lang, onlyMode) {
+  var entries = _mergeMatrixEntries(winRows, macRows, omaRows);
+  var modeFilter = String(onlyMode || "").toLowerCase();
+  var scoped = [];
+  for (var i = 0; i < entries.length; i++) {
+    if (modeFilter && !modeKeyForRow(entries[i], modeFilter)) continue;
+    scoped.push(entries[i]);
+  }
+  return extractCategories(scoped, lang);
+}
+
+function buildMatrixGroups(winRows, macRows, omaRows, query, lang, selectedCategory, onlyMode) {
+  var entries = _mergeMatrixEntries(winRows, macRows, omaRows);
+  var q = String(query || "").trim().toLowerCase();
+  var cat = String(selectedCategory || "all");
+  var modeFilter = String(onlyMode || "").toLowerCase();
+
+  var scoped = [];
+  for (var si = 0; si < entries.length; si++) {
+    var se = entries[si];
+    if (modeFilter && !modeKeyForRow(se, modeFilter)) continue;
+    scoped.push(se);
+  }
+  var categories = extractCategories(scoped, lang);
+
+  var groups = [];
+  var groupIndex = {};
+  var totalCount = 0;
+
+  for (var i = 0; i < scoped.length; i++) {
+    var e = scoped[i];
+    if (cat !== "all" && e.category !== cat) continue;
+    var catLabel = categoryLabel(e.category, lang);
+    if (q !== "") {
+      var keyHay = modeFilter
+        ? searchableKeyText(modeKeyForRow(e, modeFilter), modeFilter)
+        : (searchableKeyText(e.winKey, "windows") + " " + searchableKeyText(e.macKey, "mac") + " " + searchableKeyText(e.omaKey, "omarchy"));
+      var hay = (e.name + " " + e.description + " " + e.category + " " + catLabel + " " + keyHay).toLowerCase();
+      if (hay.indexOf(q) === -1) continue;
+    }
+    var g = groupIndex[e.category];
+    if (!g) {
+      g = { id: e.category, label: catLabel, items: [] };
+      groupIndex[e.category] = g;
+      groups.push(g);
+    }
+    g.items.push(e);
+    totalCount += 1;
+  }
+
+  return { groups: groups, count: totalCount, categories: categories };
 }

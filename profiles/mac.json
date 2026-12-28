@@ -85,6 +85,11 @@
       "key": "Z"
     },
     {
+      "action": "snap_undo",
+      "mod": "SUPER ALT SHIFT",
+      "key": "Z"
+    },
+    {
       "action": "file_manager",
       "mod": "SUPER ALT",
       "key": "E"
@@ -217,6 +222,46 @@
       "action": "forward_shortcut",
       "forward": "CTRL 9",
       "name": "切换到第9个标签页"
+    },
+    {
+      "mod": "SUPER",
+      "key": "L",
+      "action": "forward_shortcut",
+      "forward": "CTRL L",
+      "when_apps": ["browser"],
+      "fallback_action": "cycle_workspace_layout",
+      "name": "聚焦地址栏"
+    },
+    {
+      "mod": "SUPER",
+      "key": "N",
+      "action": "forward_shortcut",
+      "forward": "CTRL N",
+      "name": "新建窗口/文件"
+    },
+    {
+      "mod": "SUPER",
+      "key": "P",
+      "action": "forward_shortcut",
+      "forward": "CTRL P",
+      "when_apps": ["browser", "editor"],
+      "name": "快速打开/打印"
+    },
+    {
+      "mod": "SUPER",
+      "key": "bracketleft",
+      "action": "forward_shortcut",
+      "forward": "ALT Left",
+      "when_apps": ["browser"],
+      "name": "浏览器后退"
+    },
+    {
+      "mod": "SUPER",
+      "key": "bracketright",
+      "action": "forward_shortcut",
+      "forward": "ALT Right",
+      "when_apps": ["browser"],
+      "name": "浏览器前进"
     },
     {
       "action": "app_switch_next",

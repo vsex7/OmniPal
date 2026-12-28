@@ -4,34 +4,52 @@
 
 ---
 
-## [v1.9.0] - 未发布（草稿）
+## [v2.0.0] - 2026-12-01
 
-### ✨ 新功能
-- **窗口标题栏记忆持久化**：解决窗口标题栏开启/关闭状态记不住的问题；通过 `omni-profile titlebars on|off|toggle` 或设置面板切换时，自动持久化至独立的 `~/.config/omnipal/persistence.json`，在冷启动、Socket 重连与 `hyprctl reload` 时全自动精准恢复。
+### 🛡️ 架构加固与高危修复
+- **工作区布局账本持久化与防污染**：新增受管持久化账本 `~/.config/omnipal/workspace_layouts_ledger.json`（替代仅存 tmpfs `state.json`），记录工作区原布局与原文件备份，拒绝将 OmniPal 自身生成的 `.lua` 模板误记为原布局；重启后执行 `restore --teardown` 或 `uninstall.sh` 可完整还原并清理残留模板文件，还原写入全程原子替换。
+- **重载后绑定恢复防污染**：`_reinject_active_bindings()` 正确传入 `own_overlay` 排除自家绑定，防止合成器配置重载后把自家 handler 误存入 native stash；`strip_overlay_from_details()` 在无法可靠识别归属时改为 fail-safe 走 `reload` 兜底，不再盲删 native 绑定。
+- **全局窗口策略跨工作区生效**：守护进程监听 `workspace>>` / `workspacev2>>` 事件，当处于 `floating` / `scrolling` 等策略时自动应用到切入的新工作区并记账，还原/退出时全量恢复所有已修改工作区。
+- **进程/线程并发锁与 Watcher 健壮性**：`engine_lock` 增加进程内 `threading.RLock` 并将默认超时提升至 8.0s，`atomic_write_json` 补齐 `fsync`；socket2 watcher 事件级捕获 `TimeoutError` 不再盲目断线重连；`_write_active_overlay` 与 `toggle_titlebars` 严格检查返回值，避免静默失败或误报成功；引擎构造懒加载消除只读查询副作用。
+- **卸载脚本与一致性门禁加固**：`uninstall.sh` 严格校验 `OMNIPAL_RUN_DIR`（basename 必须为 `omnipal`，拒绝 `/` 与 `$HOME`）、精确校验 daemon cmdline 杜绝误杀、同步清理 `workspace_layouts_ledger.json`；`check_consistency.py` 对畸形 `actions.json` 返回明确错误而非崩溃。
+
+### 🎨 产品体验与文案升级
+- **真实切换状态反馈**：顶栏模式指示器与首次上手指南均改为「正在切换… → CLI 确认后显示已切换/撤回 → 失败展示退出码与重试」，不再提前乐观宣称已切换。
+- **上手路径与文案清晰化**：`README.md` 安装后前置四步图形上手路径并区分「运行时内存热键」与「可逆偏好/布局同步」；引导文案明确顶栏右键切换、`Super+L` 在 macOS 模式下的浏览器/非浏览器分流与「在速查表内按 G」；速查表默认聚焦当前模式视图；设置中心「重启后记住我的设置」消除“磁盘零残留”表述冲突，应用规则捕获未读到活动窗口时给出清晰提示。
+
+### ✨ 核心能力（含原 v1.9.0 草稿合并发布）
+- **核心引擎模块化架构 (`engine/omnipal/`)**：将引擎按职责拆分为 `core.py`（< 800 行）、`window_ops.py`、`snap.py`、`app_rules.py`、`diagnostics.py`、`hypr_ipc.py`、`profiles.py`、`validation.py`、`daemon.py`、`paths.py`、`util.py`、`dock.py` 与 `version.py`；运行期目录（`OMNIPAL_RUN_DIR`）支持全程动态解析、零旧常量泄漏。
+- **窗口标题栏记忆持久化**：解决窗口标题栏开启/关闭状态记不住的问题；通过 `omni-profile titlebars on|off|toggle` 或状态栏右键菜单切换时，自动持久化至独立的 `~/.config/omnipal/persistence.json`，在冷启动、Socket 重连与 `hyprctl reload` 时全自动精准恢复。
 - **Omarchy 4.5 核心原生与智能体速查**：
-  - 规避冲突：释放 Windows 模式下的 `Super+I` 留给 Omarchy 4.5 循环切换输入法，并加入受保护键位名单（`schema/protected_bindings.json`）。
-  - 速查表展示：在速查表（原生模式下或通过 `--with-omarchy`）中直接呈现 Omarchy 4.5 核心能力，涵盖 Quake 智能体终端（`Super+~`）、Superwhisper 语音听写（`Alt+Space`）、输入法切换（`Super+I`）、工作区布局循环（`Super+L`）、窗口最小化到 Dock（`Super+M`）、系统菜单（`Super+Space`）与壁纸切换（`Super+Alt+Space`）。
-  - 原生应用保护：为 Omarchy 4.5 原生套件（`Monologue` 录音、`Omacut` 剪辑、`Signed` 签名、`Disktree` 磁盘分析）加入 `OWN_SIZE_CLASSES` 与对话框保护白名单，在浮动策略下完整保持应用自身设计尺寸与比例。
+  - 规避冲突：释放 Windows 模式下的 `Super+I` 留给 Omarchy 4.5 循环切换输入法，并加入受保护键位名单（`schema/protected_bindings.json`）；Windows 模式剪贴板历史改绑为 `Super+Alt+V`，保留 `Super+V` 给 Omarchy 原生通用粘贴（`profiles/windows.json` 共 19 项绑定）。
+  - 速查表展示：在速查表（原生模式下或通过 `--with-omarchy`）中直接呈现 Omarchy 4.5 核心能力，涵盖 Quake 智能体终端（`Super+~`）、Superwhisper 语音听写（`Alt+Space`）、输入法切换（`Super+I`）、工作区布局循环（`Super+L`）、窗口最小化到 Dock（`Super+M`）、系统菜单（`Super+Space`）与壁纸切换（`Super+Ctrl+Space`）。
+  - 原生应用保护：为 Omarchy 4.5 原生套件（`Monologue` 录音、`Omacut` 剪辑、`Signed` 签名、`Disktree` 磁盘分析）加入 `OWN_SIZE_CLASSES` 与对话框保护白名单。
 - **硬件平台智能探测与模式推荐**：`engine.detect_platform_preference()` 与 `omni-profile doctor` 自动探测硬件架构（DMI 厂商与 Asahi Linux Apple Silicon 设备树），在 Apple 设备上推荐 `mac` 模式，在通用 PC 上推荐 `windows` 模式，并在诊断中给出明确建议。
 - **系统经典肌肉记忆补齐**：
-  - Windows 模式补齐 `Win+D`（显示桌面 / 最小化当前工作区所有窗口，再次按下还原）、`Win+Shift+Left/Right`（移动窗口至左/右显示器）。
+  - Windows 模式补齐 `Win+D`（`toggle_desktop` 支持平铺/滚动工作区经 `special:omnipal_desktop_<ws>` 最小化与还原，以及浮动工作区原生最小化）、`Win+Shift+Left/Right`（移动窗口至左/右显示器）。
   - macOS 模式补齐 `Cmd+Opt+D`（`toggle_dock`）与 `Cmd+H`（`minimize_window`）。
 - **解除窗口置顶**：新增 `omni-profile unpin [address] [--all]` 命令与 `doctor` 置顶窗口（Pinned）诊断，精确解除 `Super+O`（`omarchy-hyprland-window-pop`）导致的跨工作区强制置顶，防止反向置顶并校验底层返回码。
-- **上手指南**：安装后第一次登录自动打开一次速查表，显示三步指南（选模式 / 记住三个固定快捷键 / 在设置里调窗口策略或按应用自动切换）。只显示一次（`~/.config/omnipal/onboarding.json`），之后在速查表按 G 或菜单里重新打开；`omni-profile onboarding reset` 可让它下次登录再出现。安装脚本结束时列出三个固定快捷键。
+- **上手指南**：安装后第一次登录自动打开一次速查表，显示三步指南（内置硬件智能推荐与一键选择 Windows / macOS / 原生模式 / 记住三个固定快捷键 / Omarchy 原生协同与应用规则）。只显示一次（`~/.config/omnipal/onboarding.json`），之后在速查表按 G 或菜单里重新打开；`omni-profile onboarding reset` 可让它下次登录再出现。安装脚本结束时列出三个固定快捷键。
 - **Omarchy 菜单「快捷键模式」**：Super+Space → Setup → 快捷键模式，可切换模式、打开设置、速查表、上手指南。通过 Omarchy 官方用户扩展 `~/.config/omarchy/extensions/omarchy-menu.jsonc` 注册，只写一个带标记的区块；`omni-profile menu install|uninstall|status`，安装/卸载脚本自动调用，导入模式后自动刷新。
-- **接管的原生快捷键**：设置的模式卡片和速查表列出该模式接管的 Omarchy 原生快捷键与「原来的功能」，固定入口单独标注；读不到 Hyprland 快捷键时显示灰色提示（数据来自 `omni-profile doctor --json` 的 `takeovers`）。
-- **mac 模式快捷键转发**：Super+W、T、Shift+T、F、Z、Shift+Z、A、S、L、R 和 1–9 会转成对应的 Ctrl 组合发给当前应用，比如 Cmd+W 在浏览器里只关标签页，Cmd+1 切到第一个标签。终端里改发 Ctrl+Shift，Ctrl+W 删单词、Ctrl+C 中断不受影响。
-- **mac 模式应用切换**：Super+Tab 和 Super+Shift+Tab 在当前工作区的窗口之间切换，不切走工作区。
+- **接管的原生快捷键**：速查表列出该模式接管的 Omarchy 原生快捷键与「原来的功能」，固定入口单独标注；读不到 Hyprland 快捷键时显示灰色提示（数据来自 `omni-profile doctor --json` 的 `takeovers`）。
+- **mac 模式智能快捷键转发**：支持按应用分组/类名作用域（`when_apps`）与原生动作回退（`fallback_action`）。除全局 `Super+W`、`T`、`Shift+T`、`F`、`Z`、`Shift+Z`、`S`、`R`、`N` 和 `1–9` 外，还支持 `Super+L`（浏览器聚焦地址栏、其他窗口回退循环工作区布局）、`Super+P`（浏览器/编辑器内触发打印/快速打开）与 `Super+[` / `Super+]`（浏览器前进/后退），共 22 项转发；终端里自动改发 `Ctrl+Shift`，`Ctrl+W` 删单词、`Ctrl+C` 中断不受影响。
+- **Windows 模式 `Print` 对齐原生交互截图**：`Print` 切换至 `screenshot_interactive`（支持框选、回车截窗与 `Ctrl+回车` 全屏），更符合 Windows 11 截图工具直觉。
+- **mac 模式应用切换**：`Super+Tab` 和 `Super+Shift+Tab` 通过纯 Hyprland Lua 闭包在当前工作区的窗口之间切换，不切走工作区、不启动外部进程。
 - 转发完全在 Hyprland 的 Lua 里完成，不启动外部进程，连按不发黏。
 - 可在 `~/.config/omnipal/terminals.json` 自定义终端名单，末尾 `*` 表示前缀匹配。
-- 新命令 `omni-profile send <MOD> <KEY> [--class <类名>]`，手动把快捷键发给当前窗口。
+- 新命令 `omni-profile send <MOD> <KEY> [--class <类名>]`、`omni-profile window <focus|close|move> <address> [ws]`、`omni-profile rules toggle <类名>`、`omni-profile restore --teardown` 与 `omni-profile version`。
 
 ### 🐛 修复
-- **切回平铺时的工作区布局恢复**：按保存记录逐个恢复所有曾被设为浮动的工作区（不再只处理当前工作区、误伤无记录的工作区）；原本就是浮动的工作区不记录、不恢复；布局名写入 Omarchy 状态文件前做白名单校验（仅 `dwindle`/`scrolling`/`floating`），且仅在 Lua 生效后才落盘，写入改为原子替换，记录在状态文件不存在时也会创建。`_hypr_dispatch` 改为以 `hyprctl` 输出 `ok` 判成功、dry-run 下不再真实执行 dispatch；标题栏插件补加载改用 config-only 重载，避免整份重载清掉 OmniPal 注入的快捷键。Windows 模式删掉与 Omarchy 自带锁屏重复的 `Super+Ctrl+L`；兼容保留的 `toggle_dock` 改为真正切换 Dock 自动隐藏（`omarchy dock autohide toggle`）。
-- **持久化与 restore**：`omni-profile restore`（以及状态栏/设置等同路径）在持久化启用时会把 `persistence.json` 的 profile 同步为 `omarchy`，与 `switch`/`cycle` 一致；守护进程退出时的 cleanup restore 不会改写持久化，以免重启后丢上次模式。`persist enable` 未指定模式时优先快照当前模式，不再沿用过期的已持久化 profile。
-- **速查表可读性**：mac 模式 19 个快捷键转发各自具名（如「关闭标签页（发送 Ctrl+W）」），不再 19 行重名；同一动作的多个组合键合并为一行（如「SUPER+SLASH / SUPER+ALT+SLASH」）；新增 `app` 分类中文名「应用快捷键转发」。
+- **Win+D 与原生 Dock 最小化及贴靠 HiDPI / 浮动保护**：`toggle_desktop` 还原时仅拉回仍在 `special:omnipal_desktop_<ws>` 或 `special:minimized` 的窗口并清理 `omarchy-minimized-from-*` 标签，避免误拉回已切走工作区的窗口；`snap` 在 Lua 计算阶段支持 `m.scale` HiDPI 缩放、旋转屏（`m.transform % 2 == 1`）、窗口所在显示器优先及 `hyprbars` 标题栏高度扣除；浮动工作区下执行 `snap restore` 优先还原贴靠前浮窗几何而不破坏浮动工作区状态。
+- **Omarchy 4.6 兼容**：Dock 快捷键和状态栏通过原生显示策略切换自动隐藏，并兼容 4.5 的旧接口。关闭 Dock 时，显示桌面仍可收起和恢复浮窗。标题栏开关复用 4.6 原生样式和按钮，窗口策略还原保留原有浮动布局。
+- **切回平铺与完整 Teardown 恢复**：窗口策略（`follow-profile` / `tiled` / `scrolling` / `floating`）全面委托 Omarchy 4.5 原生 `o.workspace_mode`，移除自造 `openwindow>>` 坐标级联与 `floated_by_omnipal.json`；仅在合成器 Lua 成功后同步 `~/.local/state/omarchy/workspace-layouts/<ws_id>.lua`；切回、`restore` 或 `teardown()`（`restore --teardown` 与守护进程信号退出）遍历恢复所有被修改的工作区，同时 `teardown()` 解绑所有固定入口且绝不改写 `persistence.json`。
+- **持久化、并发锁与 `query_binds` 兜底**：损坏或非对象的 `persistence.json` 告警并返回 `enabled=False`（不再静默覆写）；`apply_app_rule` 与 `benchmark` 传 `sync_persistence=False` 不覆写持久化；`query_binds()` 返回 `None` 时标记 `native_restorable=False` 并在 `restore()` 时走 `hyprctl reload` 兜底，失败则保留 `active_overlay.json`；`combo_key` 归并 `WIN`/`LOGO`/`MOD4`/`CONTROL` 等别名，堵住保护键位与固定入口绕过；`bin/omni-profile --help` 及只读查询零文件写入副作用；`omarchy_version.py` 支持 `dev` / `omarchy-dev` 与 `4.5 == (4, 5, 0)`。
+- **真机键位生效与重载稳定性修复**：`lock_screen` 默认命令对齐 Omarchy 4.6 `omarchy-system-lock`；浮动工作区下 `Super+Down`（`restore_window`）委派 `omni-profile snap restore` 避免误取消浮动；`daemon.py` 改用尾沿聚合（`0.35s`）吸收 Hyprland 双阶段 `configreloaded>>` 并同步刷新 Catalog 与去重；`_write_workspace_layout_file()` 与 `set_titlebars()` 增加幂等保护，根治 Omarchy 4.6 `{ reload = true }` 监听导致的重复清榜与重载循环。
+- **浅色与半透明主题适配修复**：消除 QML 中所有 `Qt.darker` / `Qt.lighter` 调用（统一改用 `Commons.Color.muted` / `Util.alpha`），并保留 `CheatSheet.qml` 中 `Commons.Color.menu.background` 的原生透明度。
+- **架构与代码瘦身**：清理孤立的 `plugins/shared/Tokens.js`、CLI 合并前兜底校验、`CheatSheet.qml` 旧版 5 次串行降级脚本与 Omarchy < 4.5 标题栏手工加载分支；抽离 `validation.py`、`snap.py`、`app_rules.py`、`KeyCell.qml`、`OnboardingDialog.qml` 与共享 `OmniCli.qml`（8 个共享资产跨 5 插件零软链接同步）。
+- **速查表可读性**：mac 模式快捷键转发各自具名（如「关闭标签页（发送 Ctrl+W）」），不再重名；同一动作的多个组合键合并为一行；新增 `app` 分类中文名「应用快捷键转发」。
 - **`omni-profile diff`**：读不到 Hyprland 快捷键且无快照时显示「无法判断」，不再输出「会接管 0 个原生快捷键」。
-- **数据与文档漂移清理**：`omni-profile menu` 帮助里误写的菜单键 `Super+Alt+Space` 更正为 `Super+Space`；状态栏 fallback 的模式绑定数与描述同步现行 profile（Windows 16 / macOS 34），并新增防漂移测试以 profile 为准校验；`docs/REFERENCE.md` 补齐 `send`/`diff`/`rules`/`export`/`import`/`menu`/`onboarding`/`daemon` 8 个子命令，插件数修正为 5 个；清理引擎拆分后遗留的未用 import。
+- **数据与文档漂移清理**：`omni-profile menu` 帮助里误写的菜单键 `Super+Alt+Space` 更正为 `Super+Space`；状态栏 fallback 的模式绑定数与描述同步现行 profile（Windows 19 / macOS 43）；`docs/REFERENCE.md` 补齐全部子命令、5 个插件与 `engine/omnipal/` 模块化结构；消除插件目录全部内部软链接（改为与 `plugins/shared/` 字节一致的普通文件，`check_consistency.py --sync-shared` 同步校验）；安装/卸载脚本改用官方 `omarchy plugin enable/disable`、`omarchy bar put` 与 `omarchy-shell -q shell rescanPlugins`，绝不直接改写 `shell.json`。
 
 ### 🔧 变更
 - **CI 真跑参考校验**：新增 `omarchy-reference` CI 任务，检出 `omacom/omarchy` 并通过 `OMARCHY_REF` 注入测试，使 qmllint 与「固定入口空闲 / 与 Omarchy 默认键冲突解绑」等依赖参考源码的测试不再静默跳过；测试矩阵补上 Python 3.10，与文档声明的最低版本对齐。
@@ -40,11 +58,11 @@
   - 窗口策略对接官方 `o.workspace_mode` 与顶栏/Dock 状态刷新；浮动前记录工作区原有的平铺/滚动布局，切回或 restore 时精准恢复，杜绝强行将用户的自定义布局（如 `scrolling`）冲为 `dwindle`。
   - 快捷键转发对齐 Omarchy 同款 `send_key_state` 50ms 脉冲与 `terminal` 窗口 tag 识别，杜绝快速连按卡键。
   - 释放 `mac.json` 中的 `Super+,` 给 Omarchy 4.5 核心的通知操作（2FA 验证码快速复制等）；OmniPal 控制中心固定为 `Super+Alt+I`。
-  - 清理 `mac.json` 中被 Omarchy 4.5 原生实现的重复快捷键（`Super+Q` 关闭窗口、`Super+Space` 应用启动器、`Super+A` 全选转发、`Super+M` 最小化）。
+  - 清理 `mac.json` 中被 Omarchy 4.5 原生实现的重复快捷键（`Super+Q` 关闭窗口、`Super+Space` 应用启动器、`Super+A` 全选转发）。
 - **系统保护键位**：新增 `schema/protected_bindings.json`（如 Super+Space / Omarchy 菜单），模式文件覆盖时 `check_consistency.py` 与 `omni-profile import` 直接报错，`doctor` 点名指出违规的模式与键位；mac 模式文件管理器改 Super+Alt+E。
 - **绑定级 `name`**：模式文件 binding 的可选 `name` 同时用于 Hyprland 绑定描述，`hyprctl binds` 与速查表显示一致。
-- 全局窗口策略保留：跟随模式（默认）/ 平铺 / 浮动，`omni-profile window-policy` 查看、`window-policy set <follow-profile|tiled|floating>` 设置；状态栏右键菜单「窗口策略」三行（标注「当前」）、设置模式页选择器、模式卡片「已覆盖：全局平铺/浮动」、doctor「⚠️ 已覆盖」提示；IPC `setWindowPolicy` / `getWindowPolicy`；随配置持久化记住（`persist enable --policy`）。不再在启动时清除已保存的 `window_policy`。
-- mac 模式开启时会暂时停用 Omarchy 原生的 Super+W、Super+数字绑定；还原或切到别的模式时会执行 `hyprctl reload` 把它们找回来。
+- 全局窗口策略保留：跟随模式（默认）/ 平铺 / 滚动 / 浮动，`omni-profile window-policy` 查看、`window-policy set <follow-profile|tiled|scrolling|floating>` 设置；状态栏右键菜单「窗口策略」四行（标注「当前」）、设置模式页选择器、模式卡片「已覆盖：全局平铺/滚动/浮动」、doctor「⚠️ 已覆盖」提示；IPC `setWindowPolicy` / `getWindowPolicy`；随配置持久化记住（`persist enable --policy`）。不再在启动时清除已保存的 `window_policy`。
+- mac 模式开启时会暂时停用与 `SUPER + 1..9` 冲突的原生 `code:10..18` 绑定；还原或退出 mac 模式时会执行 `hyprctl reload` 完整恢复，并由 `restore --teardown` / 守护进程退出一并解绑全部固定入口热键。
 - mac 模式不再用 Super+数字切换工作区，改用 Super+Ctrl+←/→。
 
 ### 🗑️ 移除
@@ -57,21 +75,21 @@
 ### 🪟 窗口策略与稳定性（合并自 backup/local-main-0914）
 - 动态窗口策略（tiled / floating / follow-profile，PiP、对话框、scratchpad 等特殊窗口单独处理），随持久化记忆。
 - 引擎进程间锁、原子写 JSON、绑定前先解绑，消除重复的合成器处理器；基线快捷键快照与精确还原。
-- Windows 模式注册 `app_launcher`（Super+Space / Win+S），Win+Tab 呼出任务视图。
+- Windows 模式注册 `app_launcher`（Super+Space / Win+S），Win+Tab 呼出概览。
 
 ### 🛡️ 恢复、测试与发布门禁加固
 - Restore 在 Hyprland Lua 执行或 Window Policy reload 失败时保留 `active_overlay.json`、当前模式与 floating 标记，允许 daemon 或 CLI 安全重试。
 - Window Policy reload 失败时回滚请求并返回非零状态，不再把未生效策略报告为成功。
-- 自动测试启用 `OMNIPAL_DRY_RUN`，隔离真实 Hyprland 绑定、吸附 HUD 和 Shell 刷新；benchmark 通过 `try/finally` 恢复原始模式与策略。
+- 自动测试启用 `OMNIPAL_DRY_RUN`，隔离真实 Hyprland 绑定、贴靠 HUD 和 Shell 刷新；benchmark 通过 `try/finally` 恢复原始模式与策略。
 - 发布门禁统一读取代码版本，检查 `git diff --check` 和干净工作树，并将含冷启动的单次切换/恢复预算收紧到 10ms。
 - 保证 `Super + Space` 在 Windows 模式下正确分发并彻底杜绝底层重复快捷键叠加。
 
 ### 📚 文档对齐
-- README、功能文档、AGENTS 与代码统一为 v1.8.0、6 个插件、37 个吸附分区。
-- 明确“零污染”边界为不写 Hyprland 配置；当前持久化默认开启，可执行 `omni-profile persist disable` 关闭。
+- README、CHANGELOG、功能文档、AGENTS 与代码统一为 v1.9.0、5 个插件（零软链接共享副本）、47 个动作定义、45 个贴靠分区（6 套模板）、Windows 19 / macOS 43 项覆盖（含 22 项智能转发）及模块化 `engine/omnipal/` 架构。
+- 明确“零污染”边界为不写 Hyprland 配置与 `shell.json`；当前持久化默认开启，可执行 `omni-profile persist disable` 关闭。
 
-### 🚧 发版前待办
-- 在真机 Hyprland 上验证 v1.8.0 / v1.9.0 的界面和转发。
+### ✅ 真机验证状态
+- 已在真实 Omarchy 4.6 + Hyprland 会话下完成 `mac`（43/43）与 `windows`（19/19）键位实测及状态完整还原。
 
 ---
 

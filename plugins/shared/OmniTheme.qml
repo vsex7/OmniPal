@@ -33,15 +33,15 @@ QtObject {
   readonly property color popupBorder: Commons.Color.popups.border
   readonly property color surface: Commons.Color.popups.background
   readonly property color surfaceAlt: Style.normalFillFor(t.text, t.accent)
-  readonly property color sunken: Qt.darker(Commons.Color.background, 1.25)
+  readonly property color sunken: Util.alpha(Commons.Color.foreground, 0.06)
   readonly property color scrim: Commons.Color.menu.scrim
   readonly property color menuScrim: Commons.Color.menu.scrim
   readonly property color shadow: "transparent" // native: no shadows
 
-  // ---- text (dim = the Qt.darker(fg, 1.4) first-party panels use for meta text)
+  // ---- text (uses native Color.muted so light and dark themes both stay legible)
   readonly property color text: Commons.Color.menu.text
   readonly property color textStrong: Commons.Color.menu.text
-  readonly property color textMuted: Qt.darker(Commons.Color.menu.text, 1.4)
+  readonly property color textMuted: Commons.Color.muted
 
   // ---- accent & state (Style [controls] tokens)
   readonly property color accent: Commons.Color.accent

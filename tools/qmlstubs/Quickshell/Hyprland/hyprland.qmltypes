@@ -1,19 +1,34 @@
 import QtQuick.tooling 1.2
 Module {
   Component {
+    file: "hy"; name: "QsHyprObjectModel"; accessSemantics: "reference"; prototype: "QObject"
+    Property { name: "values"; type: "QVariantList"; isReadonly: true }
+  }
+  Component {
+    file: "hy"; name: "QsHyprWorkspace"; accessSemantics: "reference"; prototype: "QObject"
+    Property { name: "id"; type: "int"; isReadonly: true }
+    Property { name: "name"; type: "QString"; isReadonly: true }
+  }
+  Component {
+    file: "hy"; name: "QsHyprMonitor"; accessSemantics: "reference"; prototype: "QObject"
+    Property { name: "name"; type: "QString"; isReadonly: true }
+    Property { name: "activeWorkspace"; type: "QsHyprWorkspace"; isPointer: true; isReadonly: true }
+    Property { name: "lastIpcObject"; type: "QVariantMap"; isReadonly: true }
+  }
+  Component {
     file: "hy"; name: "QsHyprland"; accessSemantics: "reference"; prototype: "QObject"
     exports: ["Quickshell.Hyprland/Hyprland 1.0"]; isCreatable: false; isSingleton: true; exportMetaObjectRevisions: [256]
-    Property { name: "monitors"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "workspaces"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "toplevels"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "focusedMonitor"; type: "QObject"; isPointer: true; isReadonly: true }
-    Property { name: "focusedWorkspace"; type: "QObject"; isPointer: true; isReadonly: true }
+    Property { name: "monitors"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
+    Property { name: "workspaces"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
+    Property { name: "toplevels"; type: "QsHyprObjectModel"; isPointer: true; isReadonly: true }
+    Property { name: "focusedMonitor"; type: "QsHyprMonitor"; isPointer: true; isReadonly: true }
+    Property { name: "focusedWorkspace"; type: "QsHyprWorkspace"; isPointer: true; isReadonly: true }
     Signal { name: "rawEvent"; Parameter { name: "event"; type: "QObject"; isPointer: true } }
     Method { name: "dispatch"; Parameter { name: "r"; type: "QString" } }
     Method { name: "refreshMonitors" }
     Method { name: "refreshWorkspaces" }
     Method { name: "refreshToplevels" }
-    Method { name: "monitorFor"; type: "QObject"; isPointer: true; Parameter { name: "s"; type: "QVariant" } }
+    Method { name: "monitorFor"; type: "QsHyprMonitor"; isPointer: true; Parameter { name: "s"; type: "QVariant" } }
   }
   Component {
     file: "hy"; name: "QsHyprlandFocusGrab"; accessSemantics: "reference"; prototype: "QObject"

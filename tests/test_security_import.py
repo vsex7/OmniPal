@@ -134,6 +134,34 @@ class TestLuaInjectionNeutralized(unittest.TestCase):
         forward_ops = [o for o in self.ops if "send_shortcut" in o]
         self.assertEqual(forward_ops, [])
 
+    def test_conditional_forward_when_apps_escaped_and_bad_fallback_skipped(self):
+        ops_good, _ = self.engine._build_bind_ops([
+            {
+                "action": "forward_shortcut",
+                "mod": "SUPER",
+                "key": "d",
+                "forward": "CTRL D",
+                "when_apps": [PWN, "evil*" + PWN],
+                "fallback_action": "close_window",
+            }
+        ])
+        self.assertTrue(any("o.bind(" in o for o in ops_good))
+        _, code_only = _split_lua("; ".join(ops_good))
+        for tok in ("os.execute", "os.", "print(", "require", "debug.", "--", PWN):
+            self.assertNotIn(tok, code_only)
+
+        ops_bad_fb, _ = self.engine._build_bind_ops([
+            {
+                "action": "forward_shortcut",
+                "mod": "SUPER",
+                "key": "e",
+                "forward": "CTRL E",
+                "when_apps": ["browser"],
+                "fallback_action": PWN,
+            }
+        ])
+        self.assertEqual(ops_bad_fb, [])
+
     def test_lua_str_escape_table(self):
         cases = {
             '"': '\\"',

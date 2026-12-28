@@ -2,53 +2,95 @@ import QtQuick.tooling 1.2
 Module {
   Component {
     file: "io"; name: "QsFileView"; accessSemantics: "reference"; prototype: "QObject"
-    exports: ["Quickshell.Io/FileView 1.0"]; exportMetaObjectRevisions: [256]
+    exports: ["Quickshell.Io/FileView 1.0", "Quickshell.Io/FileView 0.0"]; exportMetaObjectRevisions: [256, 0]
     Property { name: "path"; type: "QString" }
     Property { name: "watchChanges"; type: "bool" }
     Property { name: "blockLoading"; type: "bool" }
     Property { name: "blockAllReads"; type: "bool" }
+    Property { name: "blockWrites"; type: "bool" }
     Property { name: "preload"; type: "bool" }
     Property { name: "printErrors"; type: "bool" }
     Property { name: "atomicWrites"; type: "bool" }
     Property { name: "loaded"; type: "bool"; isReadonly: true }
+    Property { name: "adapter"; type: "QObject"; isPointer: true }
     Signal { name: "loaded" }
     Signal { name: "loadFailed"; Parameter { name: "error"; type: "int" } }
     Signal { name: "fileChanged" }
     Signal { name: "saved" }
     Signal { name: "saveFailed"; Parameter { name: "error"; type: "int" } }
+    Signal { name: "textChanged" }
+    Signal { name: "dataChanged" }
+    Signal { name: "pathChanged" }
+    Signal { name: "loadedChanged" }
+    Signal { name: "watchChangesChanged" }
+    Signal { name: "blockLoadingChanged" }
+    Signal { name: "blockAllReadsChanged" }
+    Signal { name: "blockWritesChanged" }
+    Signal { name: "preloadChanged" }
+    Signal { name: "printErrorsChanged" }
+    Signal { name: "atomicWritesChanged" }
+    Signal { name: "adapterChanged" }
     Method { name: "text"; type: "QString" }
+    Method { name: "data"; type: "QByteArray" }
     Method { name: "reload" }
-    Method { name: "setText"; Parameter { name: "t"; type: "QString" } }
+    Method { name: "waitForJob"; type: "bool" }
+    Method { name: "setText"; Parameter { name: "text"; type: "QString" } }
+    Method { name: "setData"; Parameter { name: "data"; type: "QByteArray" } }
+  }
+  Component {
+    file: "io"; name: "QsFileViewError"; accessSemantics: "reference"; prototype: "QObject"
+    exports: ["Quickshell.Io/FileViewError 1.0"]; isCreatable: false; isSingleton: true; exportMetaObjectRevisions: [256]
+    Enum { name: "Enum"; values: ["Success", "Unknown", "FileNotFound", "PermissionDenied", "NotAFile"] }
+    Method { name: "toString"; type: "QString"; Parameter { name: "value"; type: "int" } }
   }
   Component {
     file: "io"; name: "QsDataStream"; accessSemantics: "reference"; prototype: "QObject"
+    exports: ["Quickshell.Io/DataStream 1.0"]; isCreatable: false; exportMetaObjectRevisions: [256]
   }
   Component {
-    file: "io"; name: "QsStdioCollector"; accessSemantics: "reference"; prototype: "QsDataStream"
-    exports: ["Quickshell.Io/StdioCollector 1.0"]; exportMetaObjectRevisions: [256]
-    Property { name: "text"; type: "QString"; isReadonly: true }
-    Property { name: "waitForEnd"; type: "bool" }
-    Signal { name: "streamFinished" }
-  }
-  Component {
-    file: "io"; name: "QsSplitParser"; accessSemantics: "reference"; prototype: "QsDataStream"
-    exports: ["Quickshell.Io/SplitParser 1.0"]; exportMetaObjectRevisions: [256]
-    Property { name: "splitMarker"; type: "QString" }
+    file: "io"; name: "QsDataStreamParser"; accessSemantics: "reference"; prototype: "QObject"
+    exports: ["Quickshell.Io/DataStreamParser 1.0"]; isCreatable: false; exportMetaObjectRevisions: [256]
     Signal { name: "read"; Parameter { name: "data"; type: "QString" } }
   }
   Component {
+    file: "io"; name: "QsStdioCollector"; accessSemantics: "reference"; prototype: "QsDataStreamParser"
+    exports: ["Quickshell.Io/StdioCollector 1.0", "Quickshell.Io/StdioCollector 0.0"]; exportMetaObjectRevisions: [256, 0]
+    Property { name: "text"; type: "QString"; isReadonly: true }
+    Property { name: "data"; type: "QByteArray"; isReadonly: true }
+    Property { name: "waitForEnd"; type: "bool" }
+    Signal { name: "waitForEndChanged" }
+    Signal { name: "dataChanged" }
+    Signal { name: "streamFinished" }
+  }
+  Component {
+    file: "io"; name: "QsSplitParser"; accessSemantics: "reference"; prototype: "QsDataStreamParser"
+    exports: ["Quickshell.Io/SplitParser 1.0", "Quickshell.Io/SplitParser 0.0"]; exportMetaObjectRevisions: [256, 0]
+    Property { name: "splitMarker"; type: "QString" }
+    Signal { name: "splitMarkerChanged" }
+  }
+  Component {
     file: "io"; name: "QsProcess"; accessSemantics: "reference"; prototype: "QObject"
-    exports: ["Quickshell.Io/Process 1.0"]; exportMetaObjectRevisions: [256]
+    exports: ["Quickshell.Io/Process 1.0", "Quickshell.Io/Process 0.0"]; exportMetaObjectRevisions: [256, 0]
     Property { name: "command"; type: "QVariant" }
     Property { name: "running"; type: "bool" }
     Property { name: "environment"; type: "QVariant" }
+    Property { name: "clearEnvironment"; type: "bool" }
     Property { name: "workingDirectory"; type: "QString" }
     Property { name: "stdinEnabled"; type: "bool" }
-    Property { name: "stdout"; type: "QsDataStream"; isPointer: true }
-    Property { name: "stderr"; type: "QsDataStream"; isPointer: true }
+    Property { name: "stdout"; type: "QsDataStreamParser"; isPointer: true }
+    Property { name: "stderr"; type: "QsDataStreamParser"; isPointer: true }
     Property { name: "processId"; type: "QVariant"; isReadonly: true }
     Signal { name: "started" }
     Signal { name: "exited"; Parameter { name: "exitCode"; type: "int" } Parameter { name: "exitStatus"; type: "int" } }
+    Signal { name: "runningChanged" }
+    Signal { name: "processIdChanged" }
+    Signal { name: "commandChanged" }
+    Signal { name: "workingDirectoryChanged" }
+    Signal { name: "environmentChanged" }
+    Signal { name: "environmentClearChanged" }
+    Signal { name: "stdoutChanged" }
+    Signal { name: "stderrChanged" }
+    Signal { name: "stdinEnabledChanged" }
     Method { name: "startDetached" }
     Method { name: "signal"; Parameter { name: "s"; type: "int" } }
     Method { name: "write"; Parameter { name: "d"; type: "QString" } }
@@ -56,8 +98,10 @@ Module {
   }
   Component {
     file: "io"; name: "QsIpcHandler"; accessSemantics: "reference"; prototype: "QObject"
-    exports: ["Quickshell.Io/IpcHandler 1.0"]; exportMetaObjectRevisions: [256]
+    exports: ["Quickshell.Io/IpcHandler 1.0", "Quickshell.Io/IpcHandler 0.0"]; exportMetaObjectRevisions: [256, 0]
     Property { name: "target"; type: "QString" }
     Property { name: "enabled"; type: "bool" }
+    Signal { name: "enabledChanged" }
+    Signal { name: "targetChanged" }
   }
 }

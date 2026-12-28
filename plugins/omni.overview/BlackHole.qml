@@ -1,15 +1,9 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import qs.Commons
-import qs.Commons as Commons
 import qs.Ui
 
 // OmniPal Overview — workspace drop target.
-// Formerly a decorative "black hole" (canvas accretion disk, multi-hue glow,
-// scale/shockwave animations). Native Omarchy has no such decoration, so this is
-// now a plain square drop box: normal control border (fg@0.4) → accent 2px on
-// drag-over, terse label. API (targetWorkspaceId / isDragOver / isDraggingAny /
-// checkContains / triggerAbsorption / windowDropped) is unchanged.
 Item {
   id: blackHoleRoot
   property OmniTheme theme: OmniTheme {}
@@ -27,7 +21,6 @@ Item {
     return p.x >= 0 && p.y >= 0 && p.x <= width && p.y <= height
   }
 
-  // Kept for API compatibility; native surfaces have no absorb effect.
   function triggerAbsorption() {}
 
   BorderSurface {

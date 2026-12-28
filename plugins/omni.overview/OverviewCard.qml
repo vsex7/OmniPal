@@ -1,12 +1,10 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
 import Quickshell
 import qs.Commons
-import qs.Commons as Commons
 import qs.Ui
 
-// OmniPal Overview - GTA V 战术武器扇区卡片 (高精细节打磨)
+// OmniPal Overview - GTA V 战术武器扇区卡片
 Item {
   id: cardRoot
   property OmniTheme theme: OmniTheme {}
@@ -35,20 +33,17 @@ Item {
     anchors.centerIn: parent
     spacing: 5
 
-    // 原生应用高光矢量图标 (GTA 5 武器白模/高质感剪影)
+    // 原生应用矢量图标
     Item {
       width: 44
       height: 44
       anchors.horizontalCenter: parent.horizontalCenter
 
-      // 选中态：Omarchy selected fill
-      // Same fill/border tokens a selected native Button paints.
       BorderSurface {
         anchors.centerIn: parent
         width: 38
         height: 38
         radius: Style.cornerRadius
-        // Native selection: fg@0.08 fill, no border.
         color: cardRoot.isSelected ? Util.alpha(cardRoot.theme.text, 0.08) : "transparent"
         borderSpec: Border.none()
       }
@@ -62,8 +57,9 @@ Item {
       }
     }
 
-    // 应用名：常规字重、原样大小写
+    // 应用名：常规字重、原样大小写、纯文本防注入
     Text {
+      textFormat: Text.PlainText
       text: cardRoot.appName
       color: cardRoot.isSelected ? cardRoot.theme.accent : cardRoot.theme.text
       font.pixelSize: Style.font.body
@@ -73,8 +69,9 @@ Item {
       width: Math.min(implicitWidth, 168)
     }
 
-    // 状态标识 (选中时为亮橙加亮 ACTIVE，未选中为快捷键 [1])
+    // 状态标识
     Text {
+      textFormat: Text.PlainText
       text: cardRoot.isSelected ? "active" : cardRoot.shortcutKey
       color: cardRoot.isSelected ? cardRoot.theme.selectedText : cardRoot.theme.textMuted
       font.pixelSize: Style.font.body

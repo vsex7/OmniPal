@@ -61,11 +61,11 @@ class TestForwardNaming(unittest.TestCase):
     def test_mac_forwards_all_named_distinctly(self):
         sheet = _engine().cheatsheet("mac")
         fw = [r for r in sheet if r["action"] == "forward_shortcut"]
-        self.assertEqual(len(fw), 17)
+        self.assertEqual(len(fw), 22)
         names = [r["name"] for r in fw]
-        self.assertEqual(len(set(names)), 17, f"duplicate forward names: {names}")
+        self.assertEqual(len(set(names)), 22, f"duplicate forward names: {names}")
         for r in fw:
-            self.assertIn("发送 Ctrl", r["name"])
+            self.assertIn("（发送 ", r["name"])
             self.assertEqual(r["category"], "app")
 
     def test_forward_name_examples(self):

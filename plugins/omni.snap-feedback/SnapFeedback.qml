@@ -13,21 +13,11 @@ import "I18n.js" as I18n
 // OmniPal 窗口贴靠反馈与 Snap Layouts 布局选择器 (omni.snap-feedback)
 //
 // 双模架构：
-// 1. 被动 HUD 模式 (interactive: false)：
-//    快捷键直接触发（如 Super + 左右上下），无焦点、毫秒级浮现半透明几何轮廓与物理像素徽标，400ms 自动淡出。
-// 2. 交互布局选择器模式 (interactive: true)：
-//    通过 Super + Z 呼出，提供类似 Windows 11 的 6 大分屏模板：
-//    • 阶梯 1（模板选择）：按 1–6 选定模板并显示各分区数字微标 [1]、[2]...
-//    • 阶梯 2（分区选择）：直接按数字键盲操即刻贴靠（如 Super+Z -> 2 -> 1）！
-//    • 键盘全流：支持方向键在 2x3 网格及分区中穿梭、Tab 循环、回车贴靠、Esc 优雅回退与关闭。
-//    • 鼠标悬停实时全屏几何投影并展示物理像素分辨率。
+// 1. 被动 HUD 模式 (interactive: false)：无焦点、轻量显示目标几何轮廓与像素尺寸，自动淡出。
+// 2. 交互布局选择器模式 (interactive: true)：两阶纯键盘/鼠标选择分屏模板与分区。
 Item {
   id: root
 
-  // ---- Theme ----------------------------------------------------------------
-  // Native first: qs.Commons Color/Style + qs.Ui widgets wherever Omarchy has one.
-  // `theme` (OmniTheme.qml) resolves the remaining custom-surface roles straight from
-  // qs.Commons; the colors.toml palette below only feeds the extended status hues.
   readonly property OmniTheme theme: OmniTheme {}
 
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
@@ -38,8 +28,14 @@ Item {
   property bool interactive: false
   property string zone: "left"
   property string hoveredZone: ""
+  property real passiveOpacity: 1.0
+  readonly property string cliPathEnv: (Quickshell.env("HOME") || "/root") + "/.local/bin:" + (Quickshell.env("PATH") || "/usr/local/bin:/usr/bin")
+
   property string langPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omnipal/language"
-  property string currentLang: "zh"
+  property string langOverride: ""
+  readonly property string currentLang: (root.langOverride === "en" || root.langOverride === "zh")
+    ? root.langOverride
+    : (String(Commons.I18n.language || "").trim().toLowerCase().slice(0, 2) === "zh" ? "zh" : "en")
   function t(text) { return I18n.t(text, root.currentLang) }
 
   FileView {
@@ -49,15 +45,14 @@ Item {
     atomicWrites: true
     printErrors: false
     onLoaded: {
-      var txt = (text() || "").trim().toLowerCase()
-      if (txt === "en" || txt === "zh") root.currentLang = txt
+      const txt = (text() || "").trim().toLowerCase()
+      if (txt === "en" || txt === "zh") root.langOverride = txt
+      else root.langOverride = ""
     }
+    onLoadFailed: root.langOverride = ""
     onFileChanged: reload()
   }
 
-  // Native chrome straight from qs.Commons (no null-guards: the Omarchy shell is the only host).
-  //   flyout card  = [menu] surface (like omarchy.emojis / menu overlays)
-  //   snap HUD pill = [popups] surface (like bar panels / OSD)
   readonly property color snapColor: Commons.Color.accent
   readonly property int hudRadius: Style.cornerRadius
   readonly property int hudBorder: Math.max(1, Style.space(2))
@@ -67,8 +62,8 @@ Item {
   readonly property var flyoutBorderSpec: Border.surfaceSpec("menu", "border", Commons.Color.menu.border, root.hudBorder)
 
   // 键盘与焦点导航状态
-  property int focusedTemplateIndex: -1  // -1 表示未选模板，0~5 表示当前选中的模板
-  property int focusedSlotIndex: 0       // 当前模板内选中的分区索引
+  property int focusedTemplateIndex: -1
+  property int focusedSlotIndex: 0
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "omni.snap-feedback"
 
@@ -76,8 +71,12 @@ Item {
   readonly property var effectiveTemplates: (root.templates && root.templates.length > 0) ? root.templates : Model.TEMPLATES
 
   readonly property var currentReserved: {
-    var pos = (Style.bar && Style.bar.position) || "top"
-    var sz = (Style.bar && Style.bar.sizeHorizontal > 0) ? Style.bar.sizeHorizontal : 34
+    const barRef = root.shell && root.shell.bar ? root.shell.bar : null
+    const pos = barRef ? String(barRef.position || "top") : "top"
+    const isVert = pos === "left" || pos === "right"
+    const sz = isVert
+      ? ((Style.bar && Style.bar.sizeVertical > 0) ? Style.bar.sizeVertical : 28)
+      : ((Style.bar && Style.bar.sizeHorizontal > 0) ? Style.bar.sizeHorizontal : 34)
     return {
       top: pos === "top" ? sz : 0,
       bottom: pos === "bottom" ? sz : 0,
@@ -90,20 +89,37 @@ Item {
   property string targetWindowAddress: ""
   property string targetWindowTitle: ""
   property string targetWindowClass: ""
+  property int undoDepth: 0
+  property var customBox: null
+
+  function ensureTemplatesLoaded() {
+    if (!root.templates || root.templates.length === 0) {
+      layoutsFile.reload()
+      if (!initSchemaProc.running) initSchemaProc.running = true
+    }
+  }
 
   function open(payloadJson) {
-    var p = ({})
-    try { p = JSON.parse(payloadJson || "{}") } catch(e) { p = ({}) }
+    let p = ({})
+    try { p = JSON.parse(payloadJson || "{}") } catch (e) { p = ({}) }
     root.targetWindowAddress = (p.target_window ? String(p.target_window).trim() : "")
     root.targetWindowTitle = (p.target_title ? String(p.target_title).trim() : "")
     root.targetWindowClass = (p.target_class ? String(p.target_class).trim() : "")
+    root.undoDepth = (typeof p.undo_depth === "number" && p.undo_depth > 0)
+      ? Math.floor(p.undo_depth)
+      : (p.can_undo === true ? 1 : 0)
+    root.ensureTemplatesLoaded()
 
     if (p.interactive === true || p.zone === "layouts" || p.zone === "picker" || (!p.zone && p.interactive !== false)) {
       if (root.opened && root.interactive) {
         root.dismiss()
         return
       }
+      fadeAnim.stop()
+      dismissTimer.stop()
+      root.passiveOpacity = 1.0
       root.interactive = true
+      root.customBox = null
       root.hoveredZone = ""
       root.focusedTemplateIndex = -1
       root.focusedSlotIndex = 0
@@ -111,17 +127,27 @@ Item {
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     } else {
       root.interactive = false
+      root.customBox = (p.custom_box && typeof p.custom_box === "object") ? p.custom_box : null
       root.hoveredZone = ""
       root.focusedTemplateIndex = -1
       root.focusedSlotIndex = 0
       root.zone = (p.zone ? String(p.zone).toLowerCase() : "left")
       root.opened = true
-      fadeAnim.restart()
+      if (root.theme.reduceMotion) {
+        fadeAnim.stop()
+        root.passiveOpacity = 1.0
+      } else {
+        root.passiveOpacity = 0.0
+        fadeAnim.restart()
+      }
       dismissTimer.restart()
     }
   }
 
   function close() {
+    fadeAnim.stop()
+    dismissTimer.stop()
+    root.passiveOpacity = 1.0
     root.opened = false
     root.interactive = false
     root.hoveredZone = ""
@@ -130,30 +156,42 @@ Item {
     root.targetWindowAddress = ""
     root.targetWindowTitle = ""
     root.targetWindowClass = ""
+    root.undoDepth = 0
+    root.customBox = null
   }
 
   function dismiss() {
-    root.opened = false
-    root.interactive = false
-    root.hoveredZone = ""
-    root.focusedTemplateIndex = -1
-    root.focusedSlotIndex = 0
-    root.targetWindowAddress = ""
-    root.targetWindowTitle = ""
-    root.targetWindowClass = ""
+    root.close()
     if (root.shell && typeof root.shell.hide === "function") root.shell.hide(root.pluginId)
+  }
+
+  function executeUndo() {
+    if (root.undoDepth <= 0) return
+    root.executeSnap("undo")
+  }
+
+  function executeCascade() {
+    const cmd = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "snap", "cascade", "--no-hud"]
+    if (typeof Quickshell.execDetached === "function") {
+      Quickshell.execDetached(cmd)
+    } else {
+      dispatchProc.command = cmd
+      dispatchProc.running = true
+    }
+    root.dismiss()
   }
 
   function executeSnap(targetZone) {
     if (!targetZone) return
-    var safePattern = /^[a-zA-Z0-9_.-]+$/
-    var cleanZone = String(targetZone).trim()
+    const safePattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/
+    const cleanZone = String(targetZone).trim()
     if (!safePattern.test(cleanZone)) return
 
-    var cmd = ["omni-profile", "snap", cleanZone]
+    const cmd = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "snap", cleanZone]
     if (root.targetWindowAddress) {
-      var cleanAddr = String(root.targetWindowAddress).trim()
-      if (safePattern.test(cleanAddr)) {
+      let cleanAddr = String(root.targetWindowAddress).trim()
+      if (cleanAddr.indexOf("address:") === 0) cleanAddr = cleanAddr.slice(8)
+      if (/^0x[0-9a-fA-F]+$/.test(cleanAddr)) {
         cmd.push(cleanAddr)
       }
     }
@@ -168,7 +206,6 @@ Item {
     root.dismiss()
   }
 
-  // IPC 接口 (唯一的外部唤出与状态指令通道，杜绝双重监听)
   IpcHandler {
     target: "omni.snap-feedback"
     function snap(z: string): void {
@@ -185,7 +222,6 @@ Item {
     }
   }
 
-  // 动态加载单一事实源规范布局缓存 (由 Engine 在 tmpfs 维护)
   property string snapLayoutsPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000") + "/omnipal/snap_layouts.json"
   FileView {
     id: layoutsFile
@@ -197,23 +233,19 @@ Item {
       Model.loadSchemaJson(text())
       root.templates = Model.TEMPLATES
     }
-    onFileChanged: {
-      reload()
-      Model.loadSchemaJson(text())
-      root.templates = Model.TEMPLATES
-    }
+    onFileChanged: reload()
   }
 
   Process {
     id: initSchemaProc
-    command: ["omni-profile", "snap-layouts", "--json"]
+    command: ["env", "PATH=" + root.cliPathEnv, "omni-profile", "snap-layouts", "--json"]
     running: false
     stdout: StdioCollector {
       id: schemaCollector
       waitForEnd: true
       onStreamFinished: function() {
-        var raw = text  // streamFinished() carries no args; read StdioCollector.text
-        var str = (raw && raw.trim() !== "") ? raw : (schemaCollector.text ? schemaCollector.text : "")
+        const raw = text
+        const str = (raw && raw.trim() !== "") ? raw : (schemaCollector.text ? schemaCollector.text : "")
         if (str && str.trim() !== "") {
           Model.loadSchemaJson(str)
           root.templates = Model.TEMPLATES
@@ -223,9 +255,7 @@ Item {
   }
 
   Component.onCompleted: {
-    if (!root.templates || root.templates.length === 0) {
-      initSchemaProc.running = true
-    }
+    root.ensureTemplatesLoaded()
   }
 
   Timer {
@@ -243,8 +273,6 @@ Item {
     running: false
   }
 
-  // Native qs.Ui OverlayWindow. The passive snap HUD must not steal focus, so keyboard
-  // focus is only Exclusive in interactive (Snap Layouts picker) mode.
   OverlayWindow {
     id: panel
     shown: root.opened
@@ -279,7 +307,6 @@ Item {
 
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
-        // Esc 键：阶梯回退或退出
         if (event.key === Qt.Key_Escape) {
           if (root.focusedTemplateIndex >= 0) {
             root.focusedTemplateIndex = -1
@@ -292,7 +319,6 @@ Item {
           return
         }
 
-        // BackSpace 键：回退至模板选择
         if (event.key === Qt.Key_Backspace) {
           if (root.focusedTemplateIndex >= 0) {
             root.focusedTemplateIndex = -1
@@ -303,17 +329,31 @@ Item {
           }
         }
 
-        // 数字键 1-6 处理 (Windows 11 Snap Layouts 核心两阶逻辑：支持主键盘与小键盘)
-        // Qt has no Key_NumpadN: keypad digits arrive as Key_1..Key_6 + KeypadModifier,
-        // so this one range covers both rows.
-        var isNumKey = (event.key >= Qt.Key_1 && event.key <= Qt.Key_6)
+        if (event.key === Qt.Key_U || event.key === Qt.Key_Z) {
+          if (root.undoDepth > 0) {
+            root.executeUndo()
+            event.accepted = true
+            return
+          }
+        }
+
+        if (event.key === Qt.Key_C) {
+          root.executeCascade()
+          event.accepted = true
+          return
+        }
+
+        const tplCount = root.effectiveTemplates.length
+        if (tplCount === 0) return
+
+        // 数字键 1-6 处理
+        const isNumKey = (event.key >= Qt.Key_1 && event.key <= Qt.Key_6)
         if (isNumKey) {
-          var num = event.key - Qt.Key_1 + 1 // 1 ~ 6
+          const num = event.key - Qt.Key_1 + 1
 
           if (root.focusedTemplateIndex === -1) {
-            // 阶段 1：未选模板时，按 1-6 选中对应模板，并默认聚焦到第 1 个分区
-            var tIndex = num - 1
-            if (tIndex >= 0 && tIndex < root.effectiveTemplates.length) {
+            const tIndex = num - 1
+            if (tIndex >= 0 && tIndex < tplCount) {
               root.focusedTemplateIndex = tIndex
               root.focusedSlotIndex = 0
               root.hoveredZone = ""
@@ -321,19 +361,16 @@ Item {
               return
             }
           } else {
-            // 阶段 2：已选模板时
-            var curTpl = root.effectiveTemplates[root.focusedTemplateIndex]
+            const curTpl = root.effectiveTemplates[root.focusedTemplateIndex]
             if (curTpl && curTpl.slots) {
-              var slotIdx = num - 1
+              const slotIdx = num - 1
               if (slotIdx >= 0 && slotIdx < curTpl.slots.length) {
-                // 按下有效分区编号，立即贴靠！
                 root.executeSnap(curTpl.slots[slotIdx].id)
                 event.accepted = true
                 return
               } else {
-                // 若输入的数字超出了当前模板的分区数，但属于 1-6，则快捷跳选至目标模板！
-                var jumpIndex = num - 1
-                if (jumpIndex >= 0 && jumpIndex < root.effectiveTemplates.length) {
+                const jumpIndex = num - 1
+                if (jumpIndex >= 0 && jumpIndex < tplCount) {
                   root.focusedTemplateIndex = jumpIndex
                   root.focusedSlotIndex = 0
                   root.hoveredZone = ""
@@ -345,13 +382,12 @@ Item {
           }
         }
 
-        // 方向键左
         if (event.key === Qt.Key_Left) {
           if (root.focusedTemplateIndex === -1) {
             root.focusedTemplateIndex = 0
             root.focusedSlotIndex = 0
           } else {
-            var tplLeft = root.effectiveTemplates[root.focusedTemplateIndex]
+            const tplLeft = root.effectiveTemplates[root.focusedTemplateIndex]
             if (tplLeft && tplLeft.slots && tplLeft.slots.length > 0) {
               root.focusedSlotIndex = (root.focusedSlotIndex - 1 + tplLeft.slots.length) % tplLeft.slots.length
             }
@@ -361,13 +397,12 @@ Item {
           return
         }
 
-        // 方向键右
         if (event.key === Qt.Key_Right) {
           if (root.focusedTemplateIndex === -1) {
             root.focusedTemplateIndex = 0
             root.focusedSlotIndex = 0
           } else {
-            var tplRight = root.effectiveTemplates[root.focusedTemplateIndex]
+            const tplRight = root.effectiveTemplates[root.focusedTemplateIndex]
             if (tplRight && tplRight.slots && tplRight.slots.length > 0) {
               root.focusedSlotIndex = (root.focusedSlotIndex + 1) % tplRight.slots.length
             }
@@ -377,7 +412,6 @@ Item {
           return
         }
 
-        // 方向键上
         if (event.key === Qt.Key_Up) {
           if (root.focusedTemplateIndex >= 3) {
             root.focusedTemplateIndex -= 3
@@ -391,9 +425,8 @@ Item {
           return
         }
 
-        // 方向键下
         if (event.key === Qt.Key_Down) {
-          if (root.focusedTemplateIndex >= 0 && root.focusedTemplateIndex < 3) {
+          if (root.focusedTemplateIndex >= 0 && root.focusedTemplateIndex + 3 < tplCount) {
             root.focusedTemplateIndex += 3
             root.focusedSlotIndex = 0
           } else if (root.focusedTemplateIndex === -1) {
@@ -405,17 +438,34 @@ Item {
           return
         }
 
-        // Tab 键
+        if (event.key === Qt.Key_Backtab || (event.key === Qt.Key_Tab && (event.modifiers & Qt.ShiftModifier))) {
+          if (root.focusedTemplateIndex === -1) {
+            root.focusedTemplateIndex = tplCount - 1
+            root.focusedSlotIndex = 0
+          } else if (root.focusedSlotIndex > 0) {
+            root.focusedSlotIndex -= 1
+          } else {
+            root.focusedTemplateIndex = (root.focusedTemplateIndex - 1 + tplCount) % tplCount
+            const prevTpl = root.effectiveTemplates[root.focusedTemplateIndex]
+            const prevSlots = (prevTpl && prevTpl.slots) ? prevTpl.slots.length : 0
+            root.focusedSlotIndex = Math.max(0, prevSlots - 1)
+          }
+          root.hoveredZone = ""
+          event.accepted = true
+          return
+        }
+
         if (event.key === Qt.Key_Tab) {
           if (root.focusedTemplateIndex === -1) {
             root.focusedTemplateIndex = 0
             root.focusedSlotIndex = 0
           } else {
-            var tplTab = root.effectiveTemplates[root.focusedTemplateIndex]
-            if (root.focusedSlotIndex + 1 < tplTab.slots.length) {
+            const tplTab = root.effectiveTemplates[root.focusedTemplateIndex]
+            const slotCount = (tplTab && tplTab.slots) ? tplTab.slots.length : 0
+            if (root.focusedSlotIndex + 1 < slotCount) {
               root.focusedSlotIndex += 1
             } else {
-              root.focusedTemplateIndex = (root.focusedTemplateIndex + 1) % root.effectiveTemplates.length
+              root.focusedTemplateIndex = (root.focusedTemplateIndex + 1) % tplCount
               root.focusedSlotIndex = 0
             }
           }
@@ -424,12 +474,11 @@ Item {
           return
         }
 
-        // Enter / Space 键贴靠当前聚焦项
         if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-          if (root.focusedTemplateIndex >= 0 && root.focusedTemplateIndex < root.effectiveTemplates.length) {
-            var tplEnter = root.effectiveTemplates[root.focusedTemplateIndex]
+          if (root.focusedTemplateIndex >= 0 && root.focusedTemplateIndex < tplCount) {
+            const tplEnter = root.effectiveTemplates[root.focusedTemplateIndex]
             if (tplEnter && tplEnter.slots && tplEnter.slots.length > 0) {
-              var sIdx = Math.max(0, Math.min(tplEnter.slots.length - 1, root.focusedSlotIndex))
+              const sIdx = Math.max(0, Math.min(tplEnter.slots.length - 1, root.focusedSlotIndex))
               root.executeSnap(tplEnter.slots[sIdx].id)
               event.accepted = true
               return
@@ -445,59 +494,42 @@ Item {
       }
     }
 
-    // 屏幕大背景几何落区投影（被动 HUD 模式 或 交互模式下悬停/键盘选中预览）
+    // 屏幕几何落区投影
     Item {
       id: previewContainer
       anchors.fill: parent
-
-      readonly property var activeTemplateSlots: {
-        if (!root.interactive) return []
-        var tIdx = root.focusedTemplateIndex
-        if (tIdx === -1 && root.hoveredZone !== "") {
-          for (var i = 0; i < root.effectiveTemplates.length; i++) {
-            var tpl = root.effectiveTemplates[i]
-            if (tpl && tpl.slots) {
-              for (var j = 0; j < tpl.slots.length; j++) {
-                if (tpl.slots[j].id === root.hoveredZone) {
-                  return tpl.slots
-                }
-              }
-            }
-          }
-        }
-        if (tIdx >= 0 && tIdx < root.effectiveTemplates.length) {
-          var curT = root.effectiveTemplates[tIdx]
-          return (curT && curT.slots) ? curT.slots : []
-        }
-        return []
-      }
+      opacity: root.interactive ? 1.0 : root.passiveOpacity
 
       readonly property string activeTargetZone: {
         if (!root.interactive) return root.zone
         if (root.hoveredZone !== "") return root.hoveredZone
         if (root.focusedTemplateIndex >= 0 && root.focusedTemplateIndex < root.effectiveTemplates.length) {
-          var t = root.effectiveTemplates[root.focusedTemplateIndex]
+          const t = root.effectiveTemplates[root.focusedTemplateIndex]
           if (t && t.slots && t.slots.length > 0) {
-            var sIdx = Math.max(0, Math.min(t.slots.length - 1, root.focusedSlotIndex))
+            const sIdx = Math.max(0, Math.min(t.slots.length - 1, root.focusedSlotIndex))
             return t.slots[sIdx].id
           }
         }
         return ""
       }
 
+      readonly property var activeTemplateSlots: {
+        if (!root.interactive || previewContainer.activeTargetZone === "") return []
+        return Model.companionZones(root.effectiveTemplates, previewContainer.activeTargetZone, root.focusedTemplateIndex)
+      }
+
       visible: !root.interactive || (root.interactive && previewContainer.activeTargetZone !== "")
 
-      // 复合分屏全局辅助线框 (Compound Silhouette)
       Repeater {
         model: previewContainer.activeTemplateSlots
 
         delegate: Rectangle {
           id: compBox
           required property var modelData
-          readonly property var slotGeom: Model.calculateBox(modelData.id, panel.width, panel.height, 10, root.currentReserved)
+          readonly property var slotGeom: Model.calculateBox(modelData.id, panel.width, panel.height, 10, root.currentReserved, root.currentLang)
           readonly property bool isCurrentActive: modelData.id === previewContainer.activeTargetZone
 
-          visible: !compBox.isCurrentActive
+          visible: !compBox.isCurrentActive && !slotGeom.unknown
           x: slotGeom.x
           y: slotGeom.y
           width: slotGeom.width
@@ -510,7 +542,23 @@ Item {
         }
       }
 
-      readonly property var boxGeom: Model.calculateBox(activeTargetZone, panel.width, panel.height, 10, root.currentReserved)
+      readonly property var boxGeom: {
+        if (!root.interactive && root.customBox) {
+          const cw = Math.max(40, Math.round(Number(root.customBox.width) || 200))
+          const ch = Math.max(40, Math.round(Number(root.customBox.height) || 120))
+          return {
+            x: Math.round(Number(root.customBox.x) || 0),
+            y: Math.round(Number(root.customBox.y) || 0),
+            width: cw,
+            height: ch,
+            dim: cw + " × " + ch + " px",
+            icon: Icons.glyph.restore,
+            label: root.t(String(root.customBox.label || "已撤回上一窗口大小")),
+            unknown: false
+          }
+        }
+        return Model.calculateBox(activeTargetZone, panel.width, panel.height, 10, root.currentReserved, root.currentLang)
+      }
 
       Rectangle {
         id: highlightBox
@@ -520,12 +568,10 @@ Item {
         height: previewContainer.boxGeom.height
         radius: root.hudRadius
 
-        color: Util.alpha(root.snapColor, 0.12)
+        color: previewContainer.boxGeom.unknown ? Util.alpha(root.theme.danger, 0.12) : Util.alpha(root.snapColor, 0.12)
         border.width: root.hudBorder
-        border.color: root.snapColor
+        border.color: previewContainer.boxGeom.unknown ? root.theme.danger : root.snapColor
 
-
-        // 浮动指示徽章（展示区域图标、中文说明与物理像素分辨率）
         BorderSurface {
           id: infoPill
           anchors.centerIn: parent
@@ -537,7 +583,6 @@ Item {
           color: root.hudBg
           borderSpec: root.hudBorderSpec
 
-
           Row {
             id: pillRow
             anchors.centerIn: parent
@@ -545,10 +590,11 @@ Item {
 
             Text {
               font.family: Style.font.family
+              textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
-              text: Icons.glyph.snap
+              text: previewContainer.boxGeom.unknown ? Icons.glyph.warning : (previewContainer.boxGeom.icon || Icons.glyph.snap)
               font.pixelSize: Style.font.iconLarge || 18
-              color: root.snapColor
+              color: previewContainer.boxGeom.unknown ? root.theme.danger : root.snapColor
             }
 
             Column {
@@ -560,14 +606,15 @@ Item {
 
                 Text {
                   anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
                   text: previewContainer.boxGeom.label || ""
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
                   color: root.theme.textStrong
                 }
 
-                // 物理像素分辨率胶囊
                 BorderSurface {
+                  visible: !previewContainer.boxGeom.unknown && (previewContainer.boxGeom.dim || "") !== ""
                   anchors.verticalCenter: parent.verticalCenter
                   implicitWidth: dimLabel.implicitWidth + Style.space(10)
                   width: implicitWidth
@@ -579,6 +626,7 @@ Item {
                   Text {
                     id: dimLabel
                     anchors.centerIn: parent
+                    textFormat: Text.PlainText
                     text: previewContainer.boxGeom.dim || ""
                     font.family: Style.font.family
                     font.pixelSize: Style.font.body
@@ -588,7 +636,8 @@ Item {
               }
 
               Text {
-                visible: root.interactive
+                visible: root.interactive && !previewContainer.boxGeom.unknown
+                textFormat: Text.PlainText
                 text: root.t("按回车、点击或按对应数字直接贴靠")
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
@@ -605,8 +654,8 @@ Item {
       id: fadeAnim
       running: false
       NumberAnimation {
-        target: previewContainer
-        property: "opacity"
+        target: root
+        property: "passiveOpacity"
         from: 0.0
         to: 1.0
         duration: root.theme.duration(90)
@@ -614,8 +663,8 @@ Item {
       }
       PauseAnimation { duration: root.theme.duration(200) }
       NumberAnimation {
-        target: previewContainer
-        property: "opacity"
+        target: root
+        property: "passiveOpacity"
         from: 1.0
         to: 0.0
         duration: root.theme.duration(140)
@@ -623,21 +672,18 @@ Item {
       }
     }
 
-    // 交互模式：OmniPal 空间架构师级 Snap Layouts 居中选择器卡片
+    // 交互模式：Snap Layouts 居中选择器卡片
     Item {
       id: flyoutWrapper
       visible: root.interactive
       anchors.centerIn: parent
-      width: Math.min(Style.space(560), parent.width - Style.space(32))
+      width: Math.min(Style.space(580), parent.width - Style.space(32))
       height: Math.min(Style.space(370), parent.height - Style.space(32))
       opacity: root.interactive ? 1.0 : 0.0
-            Behavior on opacity { NumberAnimation { duration: root.theme.duration(140); easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: root.theme.duration(140); easing.type: Easing.OutCubic } }
 
       readonly property real cardRadius: root.hudRadius
 
-
-
-      // 卡片主体：Omarchy popup（实色主题背景 + 2px active-border，无阴影/玻璃）
       BorderSurface {
         id: flyoutCard
         anchors.fill: parent
@@ -646,14 +692,12 @@ Item {
         borderSpec: root.flyoutBorderSpec
         clip: true
 
-        // 吸收卡片空白区点击，防止点击空白处透传穿透导致面板被全屏遮罩误关闭
         MouseArea {
           anchors.fill: parent
         }
 
-
         // ============================================================
-        // 头部极简上下文栏 (Hero Header: ~36px)
+        // 头部极简上下文栏
         // ============================================================
         Item {
           id: flyoutHeader
@@ -665,20 +709,27 @@ Item {
           height: Style.space(32)
 
           Row {
+            id: headerLeftRow
             anchors.left: parent.left
+            anchors.right: stepBadgeOuter.left
+            anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(8)
+            clip: true
 
-            // 标志性视觉微徽标 — plain Nerd glyph, no tinted tile
             Text {
+              id: headerIcon
               anchors.verticalCenter: parent.verticalCenter
               font.family: Style.font.family
+              textFormat: Text.PlainText
               text: Icons.glyph.snap
               font.pixelSize: Style.font.body
               color: root.theme.text
             }
 
             Text {
+              id: headerTitle
+              textFormat: Text.PlainText
               text: root.t("贴靠布局")
               font.family: Style.font.family
               font.pixelSize: Style.font.body
@@ -686,9 +737,9 @@ Item {
               anchors.verticalCenter: parent.verticalCenter
             }
 
-            // 目标窗口芯片 (如有捕获) — PanelHero-style detail pill
             BorderSurface {
-              visible: (root.targetWindowTitle !== "" || root.targetWindowClass !== "" || root.targetWindowAddress !== "")
+              readonly property real maxTitleWidth: Math.max(0, Math.min(Style.space(170), headerLeftRow.width - headerIcon.implicitWidth - headerTitle.implicitWidth - headerLeftRow.spacing * 2 - Style.space(14)))
+              visible: (root.targetWindowTitle !== "" || root.targetWindowClass !== "" || root.targetWindowAddress !== "") && maxTitleWidth >= Style.space(24)
               height: Style.space(18)
               radius: Style.cornerRadius
               color: "transparent"
@@ -702,26 +753,111 @@ Item {
                 spacing: 4
 
                 Text {
+                  textFormat: Text.PlainText
                   text: root.targetWindowTitle || root.targetWindowClass || root.targetWindowAddress
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
                   color: Util.alpha(Color.foreground, 0.85)
                   elide: Text.ElideRight
                   maximumLineCount: 1
-                  width: Math.min(implicitWidth, Style.space(170))
+                  width: Math.min(implicitWidth, Math.max(0, Math.min(Style.space(170), headerLeftRow.width - headerIcon.implicitWidth - headerTitle.implicitWidth - headerLeftRow.spacing * 2 - Style.space(14))))
                   anchors.verticalCenter: parent.verticalCenter
                 }
               }
             }
           }
 
-          // 右侧快捷提示与关闭按钮
           Row {
+            id: stepBadgeOuter
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(8)
+            spacing: Style.space(6)
 
-            // 阶段提示药丸
+            BorderSurface {
+              id: cascadeBtn
+              height: Style.space(20)
+              radius: Style.cornerRadius
+              color: cascadeMouse.containsMouse ? Style.hoverFillFor(root.theme.text, root.snapColor) : Style.normalFillFor(root.theme.text, root.snapColor)
+              borderSpec: Border.controlSpec(cascadeMouse.containsMouse ? "focus" : "normal", root.theme.text, root.snapColor)
+              anchors.verticalCenter: parent.verticalCenter
+              implicitWidth: cascadeRow.implicitWidth + Style.space(10)
+
+              Row {
+                id: cascadeRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: Icons.glyph.cascade
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: root.snapColor
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.t("梯田")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: cascadeMouse.containsMouse ? root.snapColor : root.theme.textStrong
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                id: cascadeMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.executeCascade()
+              }
+            }
+
+            BorderSurface {
+              id: undoBtn
+              visible: root.undoDepth > 0
+              height: Style.space(20)
+              radius: Style.cornerRadius
+              color: undoMouse.containsMouse ? Style.hoverFillFor(root.theme.text, root.snapColor) : Style.normalFillFor(root.theme.text, root.snapColor)
+              borderSpec: Border.controlSpec(undoMouse.containsMouse ? "focus" : "normal", root.theme.text, root.snapColor)
+              anchors.verticalCenter: parent.verticalCenter
+              implicitWidth: undoRow.implicitWidth + Style.space(10)
+
+              Row {
+                id: undoRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: Icons.glyph.restore
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: root.snapColor
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.t("撤回") + (root.undoDepth > 1 ? " (" + root.undoDepth + ")" : "")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: undoMouse.containsMouse ? root.snapColor : root.theme.textStrong
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                id: undoMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.executeUndo()
+              }
+            }
+
             BorderSurface {
               height: Style.space(20)
               radius: Style.cornerRadius
@@ -736,6 +872,7 @@ Item {
                 spacing: 4
 
                 Text {
+                  textFormat: Text.PlainText
                   text: root.focusedTemplateIndex === -1 ? root.t("1~6 模板") : (root.currentLang === "en" ? ("Template [" + (root.focusedTemplateIndex + 1) + "] Ready") : ("模板 [" + (root.focusedTemplateIndex + 1) + "] 就绪"))
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
@@ -747,11 +884,26 @@ Item {
           }
         }
 
+        // 无模板降级提示
+        Text {
+          visible: root.effectiveTemplates.length === 0
+          anchors.centerIn: parent
+          width: parent.width - Style.space(48)
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          text: root.t("未加载到贴靠布局模板，请检查 omni-profile")
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          color: root.theme.textMuted
+        }
+
         // ============================================================
-        // 核心 2×3 微型高精显示器网格 (The 6 Layout Monitors)
+        // 核心 2×3 微型高精显示器网格
         // ============================================================
         Grid {
           id: templatesGrid
+          visible: root.effectiveTemplates.length > 0
           anchors.top: flyoutHeader.bottom
           anchors.left: parent.left
           anchors.right: parent.right
@@ -763,8 +915,6 @@ Item {
           Repeater {
             model: root.effectiveTemplates
 
-            // Template card painted with the same Style state tokens as a bordered native
-            // Button: normal → hover-cursor → focus (selected template).
             delegate: BorderSurface {
               id: tplCard
               required property var modelData
@@ -773,6 +923,19 @@ Item {
               readonly property bool isSelectedTpl: root.focusedTemplateIndex === tplCard.index
               readonly property bool isDimmed: root.focusedTemplateIndex !== -1 && !isSelectedTpl
               readonly property bool isCardHovered: cardMouse.containsMouse
+              readonly property var activeSlot: {
+                const slots = (tplCard.modelData && tplCard.modelData.slots) ? tplCard.modelData.slots : []
+                if (root.hoveredZone !== "") {
+                  for (let i = 0; i < slots.length; i++) {
+                    if (slots[i] && slots[i].id === root.hoveredZone) return slots[i]
+                  }
+                }
+                if (tplCard.isSelectedTpl && slots.length > 0) {
+                  const idx = Math.max(0, Math.min(slots.length - 1, root.focusedSlotIndex))
+                  return slots[idx] || null
+                }
+                return null
+              }
 
               width: (templatesGrid.width - templatesGrid.spacing * 2) / 3
               height: (templatesGrid.height - templatesGrid.spacing) / 2
@@ -784,7 +947,6 @@ Item {
 
               Behavior on color { ColorAnimation { duration: root.theme.duration(120) } }
               Behavior on opacity { NumberAnimation { duration: root.theme.duration(90) } }
-
 
               MouseArea {
                 id: cardMouse
@@ -803,68 +965,88 @@ Item {
                 anchors.margins: 7
                 spacing: 5
 
-                // 模板标题与编号胶囊
                 Item {
                   id: tplHeaderItem
                   width: parent.width
-                  height: 16
+                  height: Math.max(18, keyBadge.height)
 
-                  Row {
-                    anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 4
-
-                    Text {
-                      text: tplCard.modelData.title
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.body
-                      color: tplCard.isSelectedTpl ? root.snapColor : root.theme.text
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    Text {
-                      text: tplCard.modelData.hint ? ("· " + tplCard.modelData.hint) : ""
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.body
-                      color: Util.alpha(Color.foreground, 0.40)
-                      anchors.verticalCenter: parent.verticalCenter
-                      elide: Text.ElideRight
-                      width: Math.min(implicitWidth, tplHeaderItem.width - 50)
-                    }
-                  }
-
-                  // 模板编号药丸 [1] ~ [6]
                   Rectangle {
+                    id: keyBadge
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 16
-                    height: 14
+                    width: Math.max(16, keyBadgeText.implicitWidth + 6)
+                    height: Math.max(15, keyBadgeText.implicitHeight + 2)
                     radius: Style.cornerRadius
                     color: tplCard.isSelectedTpl ? root.snapColor : root.theme.chipFill
                     border.color: tplCard.isSelectedTpl ? root.snapColor : Util.alpha(root.theme.text, 0.15)
                     border.width: 1
 
                     Text {
+                      id: keyBadgeText
                       font.family: Style.font.family
+                      textFormat: Text.PlainText
                       anchors.centerIn: parent
                       text: tplCard.modelData.key || String(tplCard.index + 1)
                       font.pixelSize: Style.font.body
                       color: tplCard.isSelectedTpl ? root.theme.onAccent : Util.alpha(Color.foreground, 0.75)
                     }
                   }
+
+                  Item {
+                    id: tplHeaderLeft
+                    anchors.left: parent.left
+                    anchors.right: keyBadge.left
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: parent.height
+                    clip: true
+
+                    Text {
+                      id: tplTitleText
+                      anchors.left: parent.left
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: String(tplCard.modelData.title || "")
+                      width: Math.min(implicitWidth, tplHeaderLeft.width)
+                      elide: Text.ElideRight
+                      maximumLineCount: 1
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.body
+                      color: tplCard.isSelectedTpl ? root.snapColor : root.theme.text
+                    }
+
+                    Text {
+                      id: tplHintText
+                      anchors.left: tplTitleText.right
+                      anchors.leftMargin: 4
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      visible: width > 14 && text !== ""
+                      textFormat: Text.PlainText
+                      text: tplCard.modelData.hint ? ("· " + tplCard.modelData.hint) : ""
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.body
+                      color: Util.alpha(Color.foreground, 0.40)
+                      elide: Text.ElideRight
+                      maximumLineCount: 1
+                    }
+                  }
                 }
 
-                // 微缩屏幕画框 (Monitor Display Bezel)
                 Rectangle {
                   id: miniCanvas
                   width: parent.width
-                  height: parent.height - 21
+                  height: parent.height - tplHeaderItem.height - 5
                   radius: Style.cornerRadius
                   color: root.theme.sunken
                   border.color: Util.alpha(root.theme.text, 0.06)
                   border.width: 1
                   clip: true
 
+                  readonly property real usableW: miniCanvas.width - 4
+                  readonly property real usableH: miniCanvas.height - 4
+
+                  // Layer 1: Non-overlapping hit tiles
                   Repeater {
                     model: tplCard.modelData.slots
 
@@ -873,58 +1055,18 @@ Item {
                       required property var modelData
                       required property int index
 
-                      readonly property real usableW: miniCanvas.width - 4
-                      readonly property real usableH: miniCanvas.height - 4
-                      readonly property real slotX: 2 + modelData.xr * usableW
-                      readonly property real slotY: 2 + modelData.yr * usableH
-                      readonly property real slotW: modelData.wr * usableW
-                      readonly property real slotH: modelData.hr * usableH
+                      readonly property var hrRect: Model.hitRect(slotRect.modelData)
 
-                      readonly property bool isSlotFocused: tplCard.isSelectedTpl && root.focusedSlotIndex === slotRect.index
-                      readonly property bool isHovered: slotMouse.containsMouse || root.hoveredZone === modelData.id || isSlotFocused
-
-                      x: slotX + 1
-                      y: slotY + 1
-                      width: Math.max(10, slotW - 2)
-                      height: Math.max(10, slotH - 2)
+                      z: 1
+                      x: 2 + hrRect.xr * miniCanvas.usableW + 1
+                      y: 2 + hrRect.yr * miniCanvas.usableH + 1
+                      width: Math.max(8, hrRect.wr * miniCanvas.usableW - 2)
+                      height: Math.max(10, hrRect.hr * miniCanvas.usableH - 2)
                       radius: Style.cornerRadius
 
-                      color: isHovered ? Util.alpha(root.snapColor, 0.40) : Util.alpha(root.theme.text, 0.08)
-                      border.color: isHovered ? root.snapColor : Util.alpha(root.theme.text, 0.16)
+                      color: Util.alpha(root.theme.text, 0.08)
+                      border.color: Util.alpha(root.theme.text, slotRect.modelData.hit ? 0.12 : 0.16)
                       border.width: Math.max(1, Style.normalBorderWidth)
-
-                      Behavior on color { ColorAnimation { duration: root.theme.duration(90) } }
-                      Behavior on border.color { ColorAnimation { duration: root.theme.duration(90) } }
-
-                      // 选中模板时的数字按键角标 [1]、[2]...
-                      Rectangle {
-                        visible: tplCard.isSelectedTpl
-                        anchors.centerIn: parent
-                        width: 16
-                        height: 16
-                        radius: Style.cornerRadius
-                        color: slotRect.isSlotFocused ? root.snapColor : root.theme.sunken
-                        border.color: slotRect.isSlotFocused ? root.snapColor : Util.alpha(root.snapColor, 0.5)
-                        border.width: 1
-
-                        Text {
-                          font.family: Style.font.family
-                          anchors.centerIn: parent
-                          text: String(slotRect.index + 1)
-                          font.pixelSize: Style.font.body
-                          color: slotRect.isSlotFocused ? root.theme.onAccent : root.theme.textStrong
-                        }
-                      }
-
-                      // 未选中模板时的区域名称微标 (悬停时显现)
-                      Text {
-                        visible: !tplCard.isSelectedTpl && slotRect.isHovered
-                        anchors.centerIn: parent
-                        text: slotRect.modelData.label
-                        font.family: Style.font.family
-                        font.pixelSize: Style.font.body
-                        color: root.theme.textStrong
-                      }
 
                       MouseArea {
                         id: slotMouse
@@ -946,13 +1088,88 @@ Item {
                       }
                     }
                   }
+
+                  // Layer 2: Highlighted target span (supports spanning hit zones like 2.5/3)
+                  Rectangle {
+                    id: activeSpanOverlay
+                    z: 4
+                    visible: tplCard.activeSlot !== null
+                    x: tplCard.activeSlot ? (2 + tplCard.activeSlot.xr * miniCanvas.usableW + 1) : 0
+                    y: tplCard.activeSlot ? (2 + tplCard.activeSlot.yr * miniCanvas.usableH + 1) : 0
+                    width: tplCard.activeSlot ? Math.max(10, tplCard.activeSlot.wr * miniCanvas.usableW - 2) : 0
+                    height: tplCard.activeSlot ? Math.max(10, tplCard.activeSlot.hr * miniCanvas.usableH - 2) : 0
+                    radius: Style.cornerRadius
+
+                    color: Util.alpha(root.snapColor, 0.40)
+                    border.color: root.snapColor
+                    border.width: Math.max(1, Style.normalBorderWidth)
+
+                    Behavior on x { NumberAnimation { duration: root.theme.duration(80); easing.type: Easing.OutCubic } }
+                    Behavior on width { NumberAnimation { duration: root.theme.duration(80); easing.type: Easing.OutCubic } }
+
+                    Text {
+                      visible: !tplCard.isSelectedTpl
+                      anchors.centerIn: parent
+                      width: Math.max(0, parent.width - 4)
+                      horizontalAlignment: Text.AlignHCenter
+                      elide: Text.ElideRight
+                      textFormat: Text.PlainText
+                      text: tplCard.activeSlot ? String(tplCard.activeSlot.label || "") : ""
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.body
+                      color: root.theme.textStrong
+                    }
+                  }
+
+                  // Layer 3: Keyboard slot badges centered inside each slot's hit region
+                  Item {
+                    anchors.fill: parent
+                    z: 6
+                    visible: tplCard.isSelectedTpl
+
+                    Repeater {
+                      model: tplCard.modelData.slots
+
+                      delegate: Item {
+                        id: badgeSlot
+                        required property var modelData
+                        required property int index
+
+                        readonly property var hrRect: Model.hitRect(badgeSlot.modelData)
+                        readonly property bool isSlotFocused: tplCard.isSelectedTpl && root.focusedSlotIndex === badgeSlot.index
+
+                        x: 2 + hrRect.xr * miniCanvas.usableW + 1
+                        y: 2 + hrRect.yr * miniCanvas.usableH + 1
+                        width: Math.max(8, hrRect.wr * miniCanvas.usableW - 2)
+                        height: Math.max(10, hrRect.hr * miniCanvas.usableH - 2)
+
+                        Rectangle {
+                          anchors.centerIn: parent
+                          width: 16
+                          height: 16
+                          radius: Style.cornerRadius
+                          color: badgeSlot.isSlotFocused ? root.snapColor : root.theme.sunken
+                          border.color: badgeSlot.isSlotFocused ? root.snapColor : Util.alpha(root.snapColor, 0.5)
+                          border.width: 1
+
+                          Text {
+                            font.family: Style.font.family
+                            textFormat: Text.PlainText
+                            anchors.centerIn: parent
+                            text: String(badgeSlot.index + 1)
+                            font.pixelSize: Style.font.body
+                            color: badgeSlot.isSlotFocused ? root.theme.onAccent : root.theme.textStrong
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
           }
         }
 
-        // 底部细线 — native PanelSeparator
         PanelSeparator {
           id: footerSep
           anchors.bottom: flyoutFooter.top
@@ -964,9 +1181,6 @@ Item {
           foreground: Commons.Color.menu.text
         }
 
-        // ============================================================
-        // 底部状态与操作指引栏 (Hero Footer: ~24px)
-        // ============================================================
         Item {
           id: flyoutFooter
           anchors.bottom: parent.bottom
@@ -976,13 +1190,15 @@ Item {
           anchors.topMargin: 0
           height: Style.space(24)
 
-          // 左侧：实时悬停状态与操作指引
           Row {
             anchors.left: parent.left
+            anchors.right: kbdChipRow.left
+            anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
             spacing: 5
 
             Rectangle {
+              id: footerDot
               width: 5
               height: 5
               radius: Style.cornerRadius
@@ -991,15 +1207,21 @@ Item {
             }
 
             Text {
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              width: parent.width - footerDot.width - parent.spacing
               text: {
+                if (cascadeMouse.containsMouse) {
+                  return root.t("将当前工作区全部窗口改为梯田排布")
+                }
                 if (root.hoveredZone !== "") {
-                  var zInfo = Model.ZONES[root.hoveredZone]
-                  var lbl = zInfo ? zInfo.label : root.hoveredZone
+                  const zInfo = Model.ZONES[root.hoveredZone]
+                  const lbl = zInfo ? zInfo.label : root.hoveredZone
                   return root.currentLang === "en" ? ("Target: " + lbl + " · Click or Enter to snap") : ("落点: " + lbl + " · 点击或回车贴靠")
                 }
                 if (root.focusedTemplateIndex !== -1) {
-                  var curT = root.effectiveTemplates[root.focusedTemplateIndex]
-                  var sc = (curT && curT.slots) ? curT.slots.length : 2
+                  const curT = root.effectiveTemplates[root.focusedTemplateIndex]
+                  const sc = (curT && curT.slots) ? curT.slots.length : 2
                   return root.currentLang === "en" ? ("Template [" + (root.focusedTemplateIndex + 1) + "]: Press 1–" + sc + " to snap · Arrow keys to navigate · Esc to back") : ("模板 [" + (root.focusedTemplateIndex + 1) + "]: 按 1–" + sc + " 贴靠 · 方向键导航 · Esc 返回")
                 }
                 return root.currentLang === "en" ? "Press 1–6 to select · Hover to highlight · Esc to exit" : "按 1–6 快捷跳选 · 悬停桌面高亮轮廓 · Esc 退出"
@@ -1011,20 +1233,28 @@ Item {
             }
           }
 
-          // 右侧：紧凑键位小标签组
           Row {
+            id: kbdChipRow
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(4)
 
             Repeater {
-              model: [
-                { key: "1~6", desc: root.t("模板") },
-                { key: "1~4", desc: root.t("贴靠") },
-                { key: "Esc", desc: root.t("退出") }
-              ]
+              model: root.undoDepth > 0
+                ? [
+                    { key: "1~6", desc: root.t("模板") },
+                    { key: "1~4", desc: root.t("贴靠") },
+                    { key: "C", desc: root.t("梯田") },
+                    { key: "U", desc: root.t("撤回") },
+                    { key: "Esc", desc: root.t("退出") }
+                  ]
+                : [
+                    { key: "1~6", desc: root.t("模板") },
+                    { key: "1~4", desc: root.t("贴靠") },
+                    { key: "C", desc: root.t("梯田") },
+                    { key: "Esc", desc: root.t("退出") }
+                  ]
 
-              // Key-hint chip: normal control fill/border tokens.
               delegate: BorderSurface {
                 id: kbdChip
                 required property var modelData
@@ -1041,6 +1271,7 @@ Item {
                   spacing: 3
 
                   Text {
+                    textFormat: Text.PlainText
                     text: kbdChip.modelData.key
                     font.family: Style.font.family
                     font.pixelSize: Style.font.body
@@ -1049,6 +1280,7 @@ Item {
                   }
 
                   Text {
+                    textFormat: Text.PlainText
                     text: kbdChip.modelData.desc
                     font.family: Style.font.family
                     font.pixelSize: Style.font.body

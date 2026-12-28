@@ -48,6 +48,22 @@ Module {
     Property { name: "top"; type: "bool" } Property { name: "bottom"; type: "bool" }
   }
   Component {
+    file: "qs"; name: "QsObjectModel"; accessSemantics: "reference"; prototype: "QObject"
+    Property { name: "values"; type: "QVariantList"; isReadonly: true }
+  }
+  Component {
+    file: "qs"; name: "QsSurfaceFormat"; accessSemantics: "value"
+    Property { name: "opaque"; type: "bool" }
+  }
+  Component {
+    file: "qs"; name: "QsDesktopEntries"; accessSemantics: "reference"; prototype: "QObject"
+    exports: ["Quickshell/DesktopEntries 1.0"]; isCreatable: false; isSingleton: true
+    exportMetaObjectRevisions: [256]
+    Property { name: "applications"; type: "QsObjectModel"; isPointer: true; isReadonly: true }
+    Method { name: "heuristicLookup"; type: "QObject"; isPointer: true; Parameter { name: "appId"; type: "QString" } }
+    Method { name: "byId"; type: "QObject"; isPointer: true; Parameter { name: "id"; type: "QString" } }
+  }
+  Component {
     file: "qs"; name: "QsWindowBase"; accessSemantics: "reference"; prototype: "QObject"
     exports: ["Quickshell/QsWindow 1.0"]; isCreatable: false; exportMetaObjectRevisions: [256]
     attachedType: "QsWindowAttached"
@@ -62,7 +78,7 @@ Module {
     Property { name: "color"; type: "QColor" }
     Property { name: "screen"; type: "QObject"; isPointer: true }
     Property { name: "mask"; type: "QObject"; isPointer: true }
-    Property { name: "surfaceFormat"; type: "QVariant" }
+    Property { name: "surfaceFormat"; type: "QsSurfaceFormat" }
     Property { name: "backingWindowVisible"; type: "bool"; isReadonly: true }
     Property { name: "devicePixelRatio"; type: "double"; isReadonly: true }
     Signal { name: "windowConnected" }

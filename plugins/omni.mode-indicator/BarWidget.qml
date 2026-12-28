@@ -2,62 +2,57 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import Quickshell.Hyprland
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Icons.js" as Icons
 import "Model.js" as Model
 import "Safety.js" as Safety
+import "I18n.js" as I18n
 
 // OmniPal 托盘模式指示器与右键快捷控制面板（omni.mode-indicator）
 //
 // 遵循 Omarchy Quickshell 规范：
-// 1. 与 Omarchy 第一方 bar-widget（panels/power、panels/network）同构：
-//    根为 qs.Ui Panel（PanelController 管理开合 + 与其它 bar 面板互斥），
-//    按钮为 BarIconButton，面板为 KeyboardPanel + PanelKeyCatcher（j/k/h/l/Enter/Esc/Tab）
-// 2. 通过 FileView 监听 /run/user/1000/omnipal/state.json，毫秒级响应，零轮询开销
-// 3. 左键：快速轮转切换模式 (omni-profile cycle)
-//    右键：呼出/收起快捷控制面板 (原生 KeyboardPanel)
-//    中键：呼出设置面板 (omarchy-shell shell toggle omni.settings)
-// 4. 面板全部使用原生组件：PanelHero / PanelSectionHeader / PanelSeparator /
-//    Button（列表行，selected + hasCursor），无 ✕ 关闭（Esc / 点击外部收起）。
-//    分组：模式 / 窗口策略 / 快捷入口 / 系统 / 打开设置。设置面板同样提供完整控制，两处都可用。
-// 5. 外部点击收起、bar 弹窗互斥均由 KeyboardPanel/bar 协调器负责
-// 6. 模式与策略数据 100% 来源单一事实源 (omni-profile / state.json)
+// 1. 与 Omarchy 第一方 bar-widget 同构：根为 qs.Ui Panel，按钮为 BarIconButton，面板为 KeyboardPanel + PanelKeyCatcher
+// 2. 通过 FileView 监听 $XDG_RUNTIME_DIR/omnipal/state.json，失败时按指数退避自愈重连
+// 3. 左键：轮转模式 | 右键：快捷控制面板 | 中键：设置面板
+// 4. 模式与策略数据 100% 来源单一事实源 (omni-profile / state.json)
 Panel {
   id: root
 
-  // ---- Theme ----------------------------------------------------------------
-  // All chrome comes from qs.Commons (Color / Style) and qs.Ui components, exactly
-  // like first-party panels. Only the native colour roles are used; mode identity
-  // is the Nerd Font glyph + name (Icons.js), never a per-mode colour.
   moduleName: "omni.mode-indicator"
   ipcTarget: "omni.mode-indicator"
-  // We own the single IpcHandler for this target (extra methods below), like omarchy.power.
   manageIpc: false
 
+  readonly property string cliPathEnv: (Quickshell.env("HOME") || "/root") + "/.local/bin:" + (Quickshell.env("PATH") || "/usr/local/bin:/usr/bin")
+  readonly property string configDirPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omnipal"
   property string statePath: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/1000") + "/omnipal/state.json"
-  property string langPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omnipal/language"
+  property string langPath: root.configDirPath + "/language"
+  property string langOverride: ""
+  property string pendingLangWrite: ""
+  readonly property string currentLang: (root.langOverride === "en" || root.langOverride === "zh")
+    ? root.langOverride
+    : (String(Commons.I18n.language || "").trim().toLowerCase().slice(0, 2) === "zh" ? "zh" : "en")
+
   property string currentMode: "omarchy"
   property string currentName: "原生"
   readonly property string currentIcon: Icons.mode(root.currentMode)
   property string currentBrief: "OMA"
-  property string currentLang: "zh"
   property int activeBindingsCount: 0
   property bool engineRunning: false
   property string engineStatus: "native"
-  // Mirrors Panel.opened (PanelController); kept as a name for IPC/tests.
+  property int retryDelayMs: 2000
+  property string lastHintsMode: ""
+
   readonly property bool panelOpen: root.opened
-  // Keyboard cursor over the panel rows: profiles, policies, actions, system, then 打开设置.
   property bool cursorActive: false
   property int cursorIndex: 0
   property bool cursorFromKeyboard: false
   property string windowPolicy: "follow-profile"
+  property string floatingSize: "native"
   property string effectiveWindowMode: "tiled"
   property bool compositorConnected: false
   property var actionHints: ({})
-  // 应用规则自动切换：state.json 的 auto = {app, mode, return_to}；手动切换会清除它
   property var autoInfo: null
   readonly property bool autoActive: root.autoInfo !== null
   readonly property bool policyOverridden: Model.normalizePolicy(root.windowPolicy) !== "follow-profile"
@@ -67,31 +62,33 @@ Panel {
        : ("自动 · 因为聚焦了 " + (root.autoInfo.app || "") + " · 离开后回到 " + Model.resolveName({ id: root.autoInfo.return_to || "omarchy" }, "zh")))
     : ""
 
-  function t(text) { return Model.t(text, root.currentLang) }
+  function t(text) { return I18n.t(text, root.currentLang) }
 
   property var profiles: Model.fallbackProfiles()
   function effWindowModeLabel(mode) {
     return Model.effWindowModeLabel(mode, root.currentLang)
   }
-  // 菜单顺序与术语表一致：跟随模式（默认）/ 平铺 / 浮动；图标取自 Model.windowPolicies()
-  readonly property var policyOptions: ["follow-profile", "tiled", "floating"].map(function(id) {
-    var all = Model.windowPolicies()
-    var icon = ""
-    for (var i = 0; i < all.length; i++) if (all[i].id === id) icon = all[i].icon || ""
-    var name = id === "follow-profile" ? "跟随模式" : (id === "tiled" ? "平铺" : "浮动")
+  // 菜单顺序与术语表一致：跟随模式（默认）/ 平铺 / 滚动 / 浮动
+  readonly property var policyOptions: ["follow-profile", "tiled", "scrolling", "floating"].map(function(id) {
+    const all = Model.windowPolicies()
+    let icon = ""
+    for (let i = 0; i < all.length; i++) if (all[i].id === id) icon = all[i].icon || ""
+    const name = id === "follow-profile" ? "跟随模式" : (id === "tiled" ? "平铺" : (id === "scrolling" ? "滚动" : "浮动"))
     return { id: id, name: name, icon: icon }
   })
+  readonly property var floatingSizeOptions: Model.floatingSizePresets()
 
   function loadActionHints(rawText) {
     try {
-      var rows = JSON.parse(rawText)
-      var hints = {}
+      const rows = JSON.parse(rawText)
+      const hints = {}
       if (Array.isArray(rows)) {
-        for (var i = 0; i < rows.length; i++) {
+        for (let i = 0; i < rows.length; i++) {
           if (rows[i] && rows[i].action) hints[rows[i].action] = rows[i].key || ""
         }
       }
       root.actionHints = hints
+      root.lastHintsMode = root.currentMode
     } catch (e) {
       root.actionHints = ({})
     }
@@ -103,7 +100,8 @@ Panel {
       return
     }
     try {
-      var data = JSON.parse(rawText)
+      const data = JSON.parse(rawText)
+      const prevMode = root.currentMode
       root.currentMode = data.mode || "omarchy"
       root.autoInfo = (data.auto && typeof data.auto === "object") ? data.auto : null
       root.currentName = data.name || Model.resolveName(data)
@@ -111,31 +109,33 @@ Panel {
       root.engineStatus = data.status || (root.currentMode !== "omarchy" ? "active" : "native")
       root.currentBrief = (data.display && data.display.brief) || Model.defaultBrief(root.currentMode)
       root.windowPolicy = Model.normalizePolicy(data.window_policy)
+      root.floatingSize = Model.normalizeFloatingSize(data.floating_size)
       root.effectiveWindowMode = data.effective_window_mode || Model.computeEffectiveMode(root.windowPolicy, root.currentMode, root.profiles)
       root.compositorConnected = (data.compositor_connected !== undefined)
         ? Boolean(data.compositor_connected)
         : (Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") !== "" && Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE") !== undefined)
       root.engineRunning = true
-      if (!hintsProcess.running) hintsProcess.running = true
+      root.retryDelayMs = 2000
+      stateRetryTimer.stop()
+      if ((root.currentMode !== prevMode || root.currentMode !== root.lastHintsMode) && !hintsProcess.running) {
+        hintsProcess.running = true
+      }
     } catch (e) {
       root.engineRunning = false
     }
   }
 
+  // 合并离线重试定时器，按指数退避（2s -> 4s -> 8s -> 16s -> 30s），连上后停止。
   Timer {
     id: stateRetryTimer
-    interval: 1000
+    interval: root.retryDelayMs
     repeat: false
-    onTriggered: stateFile.reload()
-  }
-
-  // 守护进程重启或状态文件重建时自愈恢复；连接成功后自动暂停，零CPU开销
-  Timer {
-    id: autoHealTimer
-    interval: 2000
-    running: !root.engineRunning
-    repeat: true
-    onTriggered: stateFile.reload()
+    onTriggered: {
+      if (!root.engineRunning) {
+        root.retryDelayMs = Math.min(30000, root.retryDelayMs * 2)
+        stateFile.reload()
+      }
+    }
   }
 
   FileView {
@@ -147,65 +147,82 @@ Panel {
     onLoaded: root.loadState(text())
     onLoadFailed: {
       root.engineRunning = false
-      stateRetryTimer.restart()
+      if (!stateRetryTimer.running) stateRetryTimer.start()
     }
     onFileChanged: reload()
   }
 
-  Process {
+  OmniCli {
     id: listProcess
-    command: ["omni-profile", "list", "--json"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: function() {
-        var raw = text  // streamFinished() carries no args; read StdioCollector.text
-        if (!raw || raw.trim() === "") return
-        try {
-          var parsed = JSON.parse(raw)
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            root.profiles = parsed
-          }
-        } catch (e) {}
-      }
+    cliArgs: ["list", "--json"]
+    onFinished: function(exitCode, stdoutText) {
+      if (!stdoutText || stdoutText.trim() === "") return
+      try {
+        const parsed = JSON.parse(stdoutText)
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          root.profiles = parsed
+        }
+      } catch (e) {}
     }
   }
 
-  Process {
+  OmniCli {
     id: hintsProcess
-    command: ["omni-profile", "cheatsheet", "--json"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: function() {
-        var raw = text  // streamFinished() carries no args; read StdioCollector.text
-        if (raw && raw.trim() !== "") root.loadActionHints(raw)
-      }
+    cliArgs: ["cheatsheet", "--json"]
+    onFinished: function(exitCode, stdoutText) {
+      if (stdoutText && stdoutText.trim() !== "") root.loadActionHints(stdoutText)
     }
   }
 
-  property bool dockAutohide: false
+  property string dockVisibility: ""
+  readonly property string dockVisibilityLabel: {
+    switch (dockVisibility) {
+    case "always": return root.t("常驻")
+    case "first-app": return root.t("仅空工作区")
+    case "hidden": return root.t("自动隐藏")
+    case "off": return root.t("关闭")
+    default: return ""
+    }
+  }
   property bool titlebarEnabled: false
 
-  Process {
+  OmniCli {
     id: dockProbe
-    command: ["omarchy-dock", "autohide"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: function() {
-        var raw = String(text || "").trim()
-        root.dockAutohide = (raw === "on")
-      }
+    cliArgs: ["dock", "status"]
+    onFinished: function(exitCode, stdoutText) {
+      root.dockVisibility = String(stdoutText || "").trim()
     }
   }
 
-  Process {
+  OmniCli {
+    id: dockToggleProc
+    cliArgs: ["dock", "toggle"]
+    onFinished: {
+      if (!dockProbe.running) dockProbe.running = true
+    }
+  }
+
+  OmniCli {
     id: titlebarProbe
-    command: ["omni-profile", "titlebars", "status"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: function() {
-        var raw = String(text || "").trim()
-        root.titlebarEnabled = (raw === "开启" || raw === "true")
-      }
+    cliArgs: ["titlebars", "status", "--json"]
+    onFinished: function(exitCode, stdoutText) {
+      const raw = String(stdoutText || "").trim()
+      try {
+        const obj = JSON.parse(raw)
+        if (obj && typeof obj.enabled === "boolean") {
+          root.titlebarEnabled = obj.enabled
+          return
+        }
+      } catch (e) {}
+      root.titlebarEnabled = (raw === "开启" || raw === "true")
+    }
+  }
+
+  OmniCli {
+    id: titlebarToggleProc
+    cliArgs: ["titlebars", "toggle"]
+    onFinished: {
+      if (!titlebarProbe.running) titlebarProbe.running = true
     }
   }
 
@@ -216,15 +233,34 @@ Panel {
     atomicWrites: true
     printErrors: false
     onLoaded: {
-      var raw = String(text() || "").trim().toLowerCase()
-      if (raw === "en" || raw === "zh") root.currentLang = raw
+      const raw = String(text() || "").trim().toLowerCase()
+      if (raw === "en" || raw === "zh") root.langOverride = raw
+      else root.langOverride = ""
+    }
+    onLoadFailed: root.langOverride = ""
+    onFileChanged: reload()
+  }
+
+  Process {
+    id: langDirProc
+    command: ["mkdir", "-p", root.configDirPath]
+    onExited: function(exitCode) {
+      if (root.pendingLangWrite !== "") {
+        const content = root.pendingLangWrite
+        root.pendingLangWrite = ""
+        if (exitCode === 0) langFile.setText(content)
+      }
     }
   }
 
   function toggleLanguage() {
-    var next = (root.currentLang === "zh" ? "en" : "zh")
-    root.currentLang = next
-    runCmd("mkdir -p ~/.config/omnipal && echo " + next + " > ~/.config/omnipal/language")
+    const next = (root.currentLang === "zh" ? "en" : "zh")
+    root.langOverride = next
+    root.pendingLangWrite = next + "\n"
+    if (!langDirProc.running) {
+      langDirProc.command = ["mkdir", "-p", root.configDirPath]
+      langDirProc.running = true
+    }
   }
 
   Component.onCompleted: {
@@ -234,16 +270,6 @@ Panel {
     titlebarProbe.running = true
   }
 
-  function runCmd(cmd) {
-    if (root.bar && typeof root.bar.run === "function") {
-      root.bar.run(cmd)
-    } else {
-      Quickshell.execDetached(["sh", "-c", cmd])
-    }
-  }
-
-  // Panel.open()/close()/toggle() drive PanelController; the bar's popout coordinator
-  // (requestPopout/releasePopout on older shells) is handled by KeyboardPanel itself.
   function openPanel() { root.open() }
   function closePanel() { root.close() }
   function togglePanel() { root.toggle() }
@@ -252,8 +278,8 @@ Panel {
     if (opened) {
       if (!listProcess.running) listProcess.running = true
       if (!hintsProcess.running) hintsProcess.running = true
-      dockProbe.running = true
-      titlebarProbe.running = true
+      if (!dockProbe.running) dockProbe.running = true
+      if (!titlebarProbe.running) titlebarProbe.running = true
       root.cursorActive = false
       root.cursorIndex = 0
     }
@@ -274,7 +300,8 @@ Panel {
   ]
   readonly property var settingsRow: ({ icon: Icons.glyph.settings, label: "打开设置", hintKey: "omni_settings", run: "settings", closes: true })
   readonly property int policyBase: root.profiles.length
-  readonly property int actionBase: root.policyBase + root.policyOptions.length
+  readonly property int floatSizeBase: root.policyBase + root.policyOptions.length
+  readonly property int actionBase: root.floatSizeBase + root.floatingSizeOptions.length
   readonly property int systemBase: root.actionBase + root.actionRows.length
   readonly property int settingsRowIndex: root.systemBase + root.systemRows.length
   readonly property int cursorCount: root.settingsRowIndex + 1
@@ -295,18 +322,49 @@ Panel {
 
   function moveCursor(dx, dy) {
     if (!root.cursorActive) { root.cursorActive = true; root.cursorFromKeyboard = true; return }
-    if (dy !== 0) root.cursorIndex = Math.max(0, Math.min(root.cursorCount - 1, root.cursorIndex + dy))
+    const groups = [
+      { start: 0, count: root.policyBase, cols: 1 },
+      { start: root.policyBase, count: root.floatSizeBase - root.policyBase, cols: Math.max(1, root.floatSizeBase - root.policyBase) },
+      { start: root.floatSizeBase, count: root.actionBase - root.floatSizeBase, cols: Math.max(1, root.actionBase - root.floatSizeBase) },
+      { start: root.actionBase, count: root.systemBase - root.actionBase, cols: 1 },
+      { start: root.systemBase, count: root.settingsRowIndex - root.systemBase, cols: Math.max(1, root.settingsRowIndex - root.systemBase) },
+      { start: root.settingsRowIndex, count: 1, cols: 1 }
+    ]
+    let gIdx = groups.length - 1
+    for (let g = 0; g < groups.length; g++) {
+      if (root.cursorIndex >= groups[g].start && root.cursorIndex < groups[g].start + groups[g].count) {
+        gIdx = g
+        break
+      }
+    }
+    const grp = groups[gIdx]
+    const local = root.cursorIndex - grp.start
+    if (dx !== 0) {
+      root.cursorIndex = grp.start + Math.max(0, Math.min(grp.count - 1, local + dx))
+    } else if (dy !== 0) {
+      const target = local + dy * grp.cols
+      if (target >= 0 && target < grp.count) {
+        root.cursorIndex = grp.start + target
+      } else if (dy > 0 && gIdx + 1 < groups.length) {
+        root.cursorIndex = groups[gIdx + 1].start
+      } else if (dy < 0 && gIdx - 1 >= 0) {
+        const prev = groups[gIdx - 1]
+        root.cursorIndex = prev.start + (prev.cols === 2 ? Math.max(0, prev.count - 2 + (local % 2)) : 0)
+      }
+    }
     root.cursorFromKeyboard = true
   }
 
   function activateCursor() {
     if (!root.cursorActive) return
-    var i = root.cursorIndex
+    const i = root.cursorIndex
     if (i < root.policyBase) root.switchModeWithUndo(root.profiles[i].id)
-    else if (i < root.actionBase) {
-      // A policy row only applies on Enter when the keyboard put the cursor there: a mouse
-      // resting over "浮动" must not turn Enter into a global policy change.
+    else if (i < root.floatSizeBase) {
+      // A policy row only applies on Enter when the keyboard put the cursor there.
       if (root.cursorFromKeyboard) root.setPolicy(root.policyOptions[i - root.policyBase].id, "bar-menu-keyboard")
+    }
+    else if (i < root.actionBase) {
+      if (root.cursorFromKeyboard) root.setFloatingSize(root.floatingSizeOptions[i - root.floatSizeBase].id, "bar-menu-keyboard")
     }
     else if (i < root.systemBase) root.runAction(root.actionRows[i - root.actionBase])
     else if (i < root.settingsRowIndex) root.runAction(root.systemRows[i - root.systemBase])
@@ -321,38 +379,122 @@ Panel {
   }
 
   function cycleMode(reverse) {
-    var cmd = reverse ? "omni-profile cycle --reverse" : "omni-profile cycle"
-    runCmd(cmd)
+    const args = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "cycle"]
+    if (reverse) args.push("--reverse")
+    Quickshell.execDetached(args)
   }
 
   // ---- undoable mode switch (same behaviour/texts as SettingsPanel via Safety.js)
   property string undoMode: ""
   property string toastText: ""
+  property string pendingSwitchMode: ""
+  property string pendingSwitchPrev: ""
+  property bool pendingSwitchIsUndo: false
+  property bool pendingSwitchIsRestore: false
 
   function modeNameOf(id) {
-    for (var i = 0; i < root.profiles.length; i++)
+    for (let i = 0; i < root.profiles.length; i++)
       if (root.profiles[i].id === id) return Model.resolveName(root.profiles[i], root.currentLang)
     return id
   }
 
+  function applyLocalModeState(modeId) {
+    if (modeId === "omarchy") {
+      root.currentMode = "omarchy"
+      root.currentName = root.currentLang === "en" ? "Native" : "原生"
+      root.currentBrief = "OMA"
+      root.activeBindingsCount = 0
+      root.effectiveWindowMode = Model.computeEffectiveMode(root.windowPolicy, "omarchy", root.profiles)
+      return
+    }
+    root.currentMode = modeId
+    root.effectiveWindowMode = Model.computeEffectiveMode(root.windowPolicy, modeId, root.profiles)
+    for (let i = 0; i < root.profiles.length; i++) {
+      if (root.profiles[i].id === modeId) {
+        const p = root.profiles[i]
+        root.currentName = Model.resolveName(p, root.currentLang)
+        root.currentBrief = Model.resolveBrief(p)
+        root.activeBindingsCount = p.bindings_count || 0
+        break
+      }
+    }
+  }
+
+  Process {
+    id: switchProcess
+    running: false
+    onExited: function(exitCode) {
+      const target = root.pendingSwitchMode
+      const prev = root.pendingSwitchPrev
+      const wasUndo = root.pendingSwitchIsUndo
+      const wasRestore = root.pendingSwitchIsRestore
+      root.pendingSwitchMode = ""
+      root.pendingSwitchPrev = ""
+      root.pendingSwitchIsUndo = false
+      root.pendingSwitchIsRestore = false
+
+      if (exitCode === 0 && target !== "") {
+        root.applyLocalModeState(target)
+        if (wasUndo) {
+          root.undoMode = ""
+          root.toastText = Safety.undoneText(root.modeNameOf(target), root.currentLang)
+        } else {
+          root.undoMode = prev
+          const displayName = wasRestore
+            ? (root.currentLang === "en" ? "Native" : "原生")
+            : root.modeNameOf(target)
+          root.toastText = Safety.switchedText(displayName, root.currentLang)
+        }
+        toastTimer.restart()
+        stateFile.reload()
+      } else {
+        root.undoMode = ""
+        root.toastText = root.currentLang === "en"
+          ? ("Switch failed (exit " + exitCode + "), please retry")
+          : ("切换失败（退出码 " + exitCode + "），请重试")
+        toastTimer.restart()
+      }
+    }
+  }
+
   function switchModeWithUndo(modeId) {
-    if (!modeId || modeId === root.currentMode) return
-    root.undoMode = root.currentMode
-    root.toastText = Safety.switchedText(root.modeNameOf(modeId), root.currentLang)
-    toastTimer.restart()
-    root.switchMode(modeId)
+    if (!modeId || modeId === root.currentMode || switchProcess.running) return
+    const safePattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/
+    const cleanMode = String(modeId).trim()
+    if (!safePattern.test(cleanMode)) return
+    root.pendingSwitchMode = cleanMode
+    root.pendingSwitchPrev = root.currentMode
+    root.pendingSwitchIsUndo = false
+    root.pendingSwitchIsRestore = false
+    root.undoMode = ""
+    root.toastText = root.currentLang === "en"
+      ? ("Switching to " + root.modeNameOf(cleanMode) + "…")
+      : ("正在切换到 " + root.modeNameOf(cleanMode) + "…")
+    toastTimer.stop()
+    switchProcess.command = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "switch", cleanMode]
+    switchProcess.running = true
   }
 
   function undoSwitch() {
-    if (!root.undoMode) return
-    var m = root.undoMode
+    if (!root.undoMode || switchProcess.running) return
+    const m = root.undoMode
+    const safePattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/
+    const cleanMode = String(m).trim()
+    if (!safePattern.test(cleanMode)) return
     root.undoMode = ""
-    root.toastText = Safety.undoneText(root.modeNameOf(m), root.currentLang)
-    toastTimer.restart()
-    root.switchMode(m)
+    root.pendingSwitchMode = cleanMode
+    root.pendingSwitchPrev = ""
+    root.pendingSwitchIsUndo = true
+    root.pendingSwitchIsRestore = false
+    root.toastText = root.currentLang === "en"
+      ? ("Reverting to " + root.modeNameOf(cleanMode) + "…")
+      : ("正在撤回至 " + root.modeNameOf(cleanMode) + "…")
+    toastTimer.stop()
+    switchProcess.command = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "switch", cleanMode]
+    switchProcess.running = true
   }
 
-  // 还原 Omarchy 原生模式：第一次点击先确认（CONFIRM_MS 内再点一次执行），执行后 ~5s 可按 U 撤销
+  // 还原 Omarchy 原生模式：第一次点击先确认，执行后 ~5s 可按 U 撤销
   property bool restoreArmed: false
   Timer {
     id: restoreArmTimer
@@ -373,15 +515,16 @@ Panel {
   }
 
   function restoreBaseline() {
-    root.undoMode = root.currentMode
-    root.toastText = Safety.switchedText(root.currentLang === "en" ? "Native" : "原生", root.currentLang)
-    toastTimer.restart()
-    root.currentMode = "omarchy"
-    root.currentName = "原生"
-    root.currentBrief = "OMA"
-    root.activeBindingsCount = 0
-    root.effectiveWindowMode = Model.computeEffectiveMode(root.windowPolicy, "omarchy", root.profiles)
-    runCmd("omni-profile restore")
+    if (switchProcess.running) return
+    root.pendingSwitchMode = "omarchy"
+    root.pendingSwitchPrev = root.currentMode
+    root.pendingSwitchIsUndo = false
+    root.pendingSwitchIsRestore = true
+    root.undoMode = ""
+    root.toastText = root.currentLang === "en" ? "Restoring Native…" : "正在还原原生模式…"
+    toastTimer.stop()
+    switchProcess.command = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "restore"]
+    switchProcess.running = true
   }
 
   Timer {
@@ -391,67 +534,63 @@ Panel {
   }
 
   function switchMode(modeId) {
-    if (!modeId) return
-    var safePattern = /^[a-zA-Z0-9_.-]+$/
-    var cleanMode = String(modeId).trim()
-    if (!safePattern.test(cleanMode)) return
-    root.currentMode = cleanMode
-    root.effectiveWindowMode = Model.computeEffectiveMode(root.windowPolicy, cleanMode, root.profiles)
-    for (var i = 0; i < root.profiles.length; i++) {
-      if (root.profiles[i].id === cleanMode) {
-        var p = root.profiles[i]
-        root.currentName = Model.resolveName(p)
-        root.currentBrief = Model.resolveBrief(p)
-        root.activeBindingsCount = p.bindings_count || 0
-        break
-      }
-    }
-    runCmd("omni-profile switch " + cleanMode)
+    root.switchModeWithUndo(modeId)
   }
 
   function setPolicy(policyId, source) {
     if (!policyId) return
-    var norm = Model.normalizePolicy(policyId)
+    const norm = Model.normalizePolicy(policyId)
+    const rawSrc = String(source || "bar-menu").trim()
+    const cleanSrc = /^[a-zA-Z0-9_.-]+$/.test(rawSrc) ? rawSrc : "bar-menu"
     root.windowPolicy = norm
     root.effectiveWindowMode = Model.computeEffectiveMode(norm, root.currentMode, root.profiles)
-    runCmd("OMNIPAL_SOURCE=" + (source || "bar-menu") + " omni-profile window-policy set " + norm)
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "OMNIPAL_SOURCE=" + cleanSrc, "omni-profile", "window-policy", "set", norm])
+  }
+
+  function setFloatingSize(presetId, source) {
+    if (!presetId) return
+    const norm = Model.normalizeFloatingSize(presetId)
+    const rawSrc = String(source || "bar-menu").trim()
+    const cleanSrc = /^[a-zA-Z0-9_.-]+$/.test(rawSrc) ? rawSrc : "bar-menu"
+    root.floatingSize = norm
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "OMNIPAL_SOURCE=" + cleanSrc, "omni-profile", "floating-size", "set", norm])
   }
 
   function openSettings() {
-    runCmd("omarchy-shell shell toggle omni.settings")
+    Quickshell.execDetached(["omarchy-shell", "shell", "toggle", "omni.settings"])
   }
 
   function openCheatSheet() {
-    runCmd("omarchy-shell shell toggle omni.cheat-sheet")
+    Quickshell.execDetached(["omarchy-shell", "shell", "toggle", "omni.cheat-sheet"])
   }
 
-  // 重新打开首次使用引导（速查表的 guide 载荷，与速查表内按 G 相同）
   function openGuide() {
-    runCmd("omarchy-shell shell summon omni.cheat-sheet '{\"guide\":true}'")
+    Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omni.cheat-sheet", '{"guide":true}'])
   }
 
   function triggerSnap() {
-    runCmd("omni-profile snap layouts")
+    Quickshell.execDetached(["env", "PATH=" + root.cliPathEnv, "omni-profile", "snap", "layouts"])
   }
 
   function openOverview() {
-    runCmd("omarchy-shell shell toggle omni.overview")
+    Quickshell.execDetached(["omarchy-shell", "shell", "toggle", "omni.overview"])
   }
 
   function runDoctor() {
-    runCmd("which omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1 && omarchy-launch-floating-terminal-with-presentation 'omni-profile doctor' || (which xdg-terminal-exec >/dev/null 2>&1 && xdg-terminal-exec -e omni-profile doctor || omni-profile doctor)")
+    Quickshell.execDetached([
+      "env", "PATH=" + root.cliPathEnv,
+      "sh", "-c",
+      "if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then omarchy-launch-floating-terminal-with-presentation 'omni-profile doctor'; elif command -v xdg-terminal-exec >/dev/null 2>&1; then xdg-terminal-exec -e omni-profile doctor; else omni-profile doctor; fi"
+    ])
   }
 
   function toggleTitlebars() {
     root.titlebarEnabled = !root.titlebarEnabled
-    runCmd("omni-profile titlebars toggle")
-    titlebarProbe.running = true
+    if (!titlebarToggleProc.running) titlebarToggleProc.running = true
   }
 
   function toggleDock() {
-    root.dockAutohide = !root.dockAutohide
-    runCmd("omarchy-dock autohide toggle")
-    dockProbe.running = true
+    if (!dockToggleProc.running) dockToggleProc.running = true
   }
 
   IpcHandler {
@@ -465,8 +604,8 @@ Panel {
     function cycleReverse(): void { root.cycleMode(true) }
     function refresh(): void {
       stateFile.reload()
-      listProcess.running = true
-      hintsProcess.running = true
+      if (!listProcess.running) listProcess.running = true
+      if (!hintsProcess.running) hintsProcess.running = true
     }
     function openPanel(): void { root.openPanel() }
     function closePanel(): void { root.closePanel() }
@@ -476,6 +615,8 @@ Panel {
     function getWindowPolicy(): string { return root.windowPolicy }
     function getEffectiveWindowMode(): string { return root.effectiveWindowMode }
     function setWindowPolicy(policy: string): void { root.setPolicy(policy, "ipc") }
+    function getFloatingSize(): string { return root.floatingSize }
+    function setFloatingSize(preset: string): void { root.setFloatingSize(preset, "ipc") }
     function toggleLanguage(): void { root.toggleLanguage() }
     function getLanguage(): string { return root.currentLang }
   }
@@ -488,7 +629,6 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     text: root.engineRunning ? root.currentIcon : Icons.glyph.pause
-    // 自动切换期间用强调色标记（原生 WidgetButton active 状态）
     active: root.engineRunning && root.autoActive
     activeColor: Commons.Color.accent
     tooltipText: root.engineRunning
@@ -510,7 +650,7 @@ Panel {
     }
   }
 
-  // 快捷控制面板 — native KeyboardPanel (same chrome/positioning/dismissal as omarchy.power).
+  // 快捷控制面板 — native KeyboardPanel
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -518,10 +658,9 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(340))
+    contentWidth: panel.fittedContentWidth(Style.space(348))
     contentHeight: panel.fittedContentHeight(keyCatcher.implicitHeight)
 
-    // Direct child (default contentItem) works on 4.0.4 and main.
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
@@ -537,7 +676,7 @@ Panel {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        spacing: Style.spacing.md
+        spacing: Style.spacing.sm
 
         // 1. Hero 概览区
         PanelHero {
@@ -548,8 +687,8 @@ Panel {
           meta: root.engineRunning
             ? (root.autoActive
                ? root.autoText
-               : ((root.activeBindingsCount > 0 ? (root.activeBindingsCount + " " + root.t("项快捷键已覆盖")) : root.t("原生零覆盖"))
-                  + "  •  " + (root.compositorConnected ? root.t("Hyprland 连通") : root.t("未连接 Compositor"))))
+               : ((root.activeBindingsCount > 0 ? (root.activeBindingsCount + " " + (root.currentLang === "en" ? "binds" : "项覆盖")) : (root.currentLang === "en" ? "Native" : "原生零覆盖"))
+                  + "  ·  " + (root.compositorConnected ? "Hyprland" : root.t("未连接 Compositor"))))
             : root.t("引擎已停止")
           iconComponent: Text {
             textFormat: Text.PlainText
@@ -563,7 +702,6 @@ Panel {
               spacing: Style.space(6)
               anchors.verticalCenter: parent ? parent.verticalCenter : undefined
 
-              // 语言切换标识 (en / zh)，单击切换语言
               BorderSurface {
                 id: langPill
                 implicitWidth: langText.implicitWidth + Style.space(12)
@@ -595,7 +733,6 @@ Panel {
                 }
               }
 
-              // 模式简写标识 (WIN / MAC / OMA)
               BorderSurface {
                 id: briefPill
                 visible: root.engineRunning && root.currentBrief !== ""
@@ -611,7 +748,7 @@ Panel {
                   textFormat: Text.PlainText
                   anchors.centerIn: parent
                   text: root.currentBrief
-                  color: Qt.darker(Commons.Color.popups.text, 1.4)
+                  color: Commons.Color.muted
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
                   font.weight: Font.Medium
@@ -621,19 +758,7 @@ Panel {
           }
         }
 
-        // Status line: foreground text, urgent only when something is wrong.
-        Text {
-          width: parent.width
-          textFormat: Text.PlainText
-          text: (root.engineRunning ? (root.t("引擎") + " " + (root.engineStatus || "running")) : root.t("引擎已停止"))
-            + "  ·  " + (root.compositorConnected ? root.t("Hyprland 连通") : root.t("未连接 Compositor"))
-          color: (!root.engineRunning || !root.compositorConnected) ? Commons.Color.urgent : Qt.darker(Commons.Color.popups.text, 1.4)
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-          elide: Text.ElideRight
-        }
-
-        // 模式切换撤销提示（~5s，点击或按 U 撤销）
+        // 模式切换撤销提示
         Text {
           width: parent.width
           visible: root.toastText !== ""
@@ -648,40 +773,85 @@ Panel {
 
         PanelSeparator { foreground: Commons.Color.popups.text }
 
-        // 2. 肌肉记忆模式选择区 (PROFILES)
+        // 2. 肌肉记忆模式选择区 (PROFILES — 无边框 + 左侧高亮竖线)
         PanelSectionHeader {
-          text: root.t("模式") // text: "模式"
+          text: root.t("模式")
           foreground: Commons.Color.popups.text
         }
 
         Column {
           width: parent.width
-          spacing: Style.spacing.xxs
+          spacing: Style.space(2)
 
           Repeater {
             model: root.profiles
 
-            delegate: Button {
+            delegate: Rectangle {
               id: profileRow
               required property var modelData
               required property int index
               readonly property bool isActive: root.engineRunning && root.currentMode === modelData.id
+              readonly property bool isHovered: profileMouse.containsMouse || (root.cursorActive && root.cursorIndex === index)
+              readonly property bool isReturn: root.autoActive && root.autoInfo.return_to === profileRow.modelData.id
 
               width: parent.width
-              leftAlign: true
-              iconText: Icons.mode(modelData.id)
-              text: Model.resolveName(modelData, root.currentLang)
-              selected: isActive
-              hasCursor: root.cursorActive && root.cursorIndex === index
-              foreground: Commons.Color.popups.text
-              onHovered: function(on) { root.hoverRow(profileRow.index, on) }
-              onClicked: root.switchModeWithUndo(profileRow.modelData.id)
+              implicitHeight: profileContent.implicitHeight + Style.space(12)
+              radius: Style.cornerRadius
+              color: (isActive || isHovered)
+                ? Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                : "transparent"
 
-              RowHint {
-                readonly property bool isReturn: root.autoActive && root.autoInfo.return_to === profileRow.modelData.id
-                text: profileRow.isActive ? (root.autoActive ? root.t("自动") : "active")
-                  : (isReturn ? root.t("离开后回到") : String(profileRow.modelData.bindings_count))
-                color: (profileRow.isActive || isReturn) ? Commons.Color.accent : Qt.darker(Commons.Color.popups.text, 1.4)
+              // 左侧高亮竖线
+              Rectangle {
+                visible: profileRow.isActive || profileRow.isHovered
+                width: Style.space(3)
+                height: parent.height - Style.space(8)
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                radius: Style.space(1)
+                color: profileRow.isActive ? Commons.Color.accent : Commons.Color.muted
+              }
+
+              Row {
+                id: profileContent
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.leftMargin: Style.space(12)
+                anchors.rightMargin: Style.space(10)
+                spacing: Style.space(8)
+
+                Text {
+                  width: Math.max(0, profileContent.width - profileHint.width - profileContent.spacing)
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  elide: Text.ElideRight
+                  text: Icons.mode(profileRow.modelData.id) + "  " + Model.resolveName(profileRow.modelData, root.currentLang)
+                  color: profileRow.isActive ? Commons.Color.popups.text : Util.alpha(Commons.Color.popups.text, 0.78)
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  font.weight: profileRow.isActive ? Font.Medium : Font.Normal
+                }
+
+                Text {
+                  id: profileHint
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: profileRow.isActive ? (root.autoActive ? root.t("自动") : "active")
+                    : (profileRow.isReturn ? root.t("离开后回到") : String(profileRow.modelData.bindings_count))
+                  color: (profileRow.isActive || profileRow.isReturn) ? Commons.Color.accent : Commons.Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                }
+              }
+
+              MouseArea {
+                id: profileMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.hoverRow(profileRow.index, true)
+                onClicked: root.switchModeWithUndo(profileRow.modelData.id)
               }
             }
           }
@@ -689,60 +859,154 @@ Panel {
 
         PanelSeparator { foreground: Commons.Color.popups.text }
 
-        // 3. 窗口策略 (WINDOW POLICY)：当前项选中；非「跟随模式」时标注「已覆盖」
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(wpHeader.implicitHeight, effPolicyBadge.implicitHeight)
-
-          PanelSectionHeader {
-            id: wpHeader
-            text: root.t("窗口策略") // text: "窗口策略"
-            foreground: Commons.Color.popups.text
-            anchors.left: parent.left
-            anchors.right: effPolicyBadge.left
-            anchors.rightMargin: Style.spacing.sm
-            anchors.verticalCenter: parent.verticalCenter
-            elide: Text.ElideRight
-          }
-
-          Text {
-            id: effPolicyBadge
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
-            text: (root.policyOverridden ? (root.currentLang === "en" ? "overridden · " : "已覆盖 · ") : "") + (root.currentLang === "en" ? "effective: " : "生效: ") + Model.effWindowModeLabel(root.effectiveWindowMode, root.currentLang)
-            color: root.policyOverridden ? Commons.Color.accent : Qt.darker(Commons.Color.popups.text, 1.4)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.body
-          }
-        }
-
+        // 3. 窗口策略 + 浮动比例 (紧凑成组，单行无边框分段条)
         Column {
           width: parent.width
-          spacing: Style.spacing.xxs
+          spacing: Style.spacing.xs
 
-          Repeater {
-            model: root.policyOptions
-            delegate: Button {
-              id: policyRow
-              required property var modelData
-              required property int index
-              readonly property bool isCurrent: Model.normalizePolicy(root.windowPolicy) === modelData.id
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(wpHeader.implicitHeight, effPolicyBadge.implicitHeight)
 
-              width: parent.width
-              leftAlign: true
-              iconText: modelData.icon || ""
-              text: Model.resolvePolicyName(modelData.id, root.currentLang)
-              selected: isCurrent
-              hasCursor: root.cursorActive && root.cursorIndex === root.policyBase + index
+            PanelSectionHeader {
+              id: wpHeader
+              text: root.t("窗口策略")
               foreground: Commons.Color.popups.text
-              onHovered: function(on) { root.hoverRow(root.policyBase + policyRow.index, on) }
-              onClicked: root.setPolicy(policyRow.modelData.id, "bar-menu-click")
+              anchors.left: parent.left
+              anchors.right: effPolicyBadge.left
+              anchors.rightMargin: Style.spacing.sm
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
+            }
 
-              RowHint {
-                visible: policyRow.isCurrent
-                text: root.t("当前")
-                color: Commons.Color.accent
+            Text {
+              id: effPolicyBadge
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: (root.policyOverridden ? (root.currentLang === "en" ? "overridden · " : "已覆盖 · ") : "") + (root.currentLang === "en" ? "effective: " : "生效: ") + Model.effWindowModeLabel(root.effectiveWindowMode, root.currentLang)
+              color: root.policyOverridden ? Commons.Color.accent : Commons.Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          Rectangle {
+            width: parent.width
+            implicitHeight: policySegBar.implicitHeight + Style.space(4)
+            radius: Style.cornerRadius
+            color: Util.alpha(Commons.Color.popups.text, 0.05)
+
+            Row {
+              id: policySegBar
+              anchors.fill: parent
+              anchors.margins: Style.space(2)
+              spacing: Style.space(2)
+
+              Repeater {
+                model: root.policyOptions
+                delegate: Rectangle {
+                  id: policyRow
+                  required property var modelData
+                  required property int index
+                  readonly property bool isCurrent: Model.normalizePolicy(root.windowPolicy) === modelData.id
+                  readonly property bool isHovered: policyMouse.containsMouse || (root.cursorActive && root.cursorIndex === root.policyBase + index)
+
+                  width: Math.floor((policySegBar.width - Style.space(2) * Math.max(0, root.policyOptions.length - 1)) / Math.max(1, root.policyOptions.length))
+                  implicitHeight: policyCellLabel.implicitHeight + Style.space(10)
+                  radius: Style.cornerRadius
+                  color: isCurrent
+                    ? Util.alpha(Commons.Color.accent, 0.16)
+                    : (isHovered ? Util.alpha(Commons.Color.popups.text, 0.07) : "transparent")
+                  border.width: isCurrent ? 1 : 0
+                  border.color: isCurrent ? Util.alpha(Commons.Color.accent, 0.55) : "transparent"
+
+                  Text {
+                    id: policyCellLabel
+                    anchors.centerIn: parent
+                    width: parent.width - Style.space(4)
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: Model.resolvePolicyName(policyRow.modelData.id, root.currentLang)
+                    color: policyRow.isCurrent ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.78)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    font.weight: policyRow.isCurrent ? Font.Medium : Font.Normal
+                  }
+
+                  MouseArea {
+                    id: policyMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: root.hoverRow(root.policyBase + policyRow.index, true)
+                    onClicked: root.setPolicy(policyRow.modelData.id, "bar-menu-click")
+                  }
+                }
+              }
+            }
+          }
+
+          PanelSectionHeader {
+            text: root.t("浮动窗口比例")
+            foreground: Commons.Color.popups.text
+            topPadding: Style.space(2)
+          }
+
+          Rectangle {
+            width: parent.width
+            implicitHeight: floatSizeRowBar.implicitHeight + Style.space(4)
+            radius: Style.cornerRadius
+            color: Util.alpha(Commons.Color.popups.text, 0.05)
+
+            Row {
+              id: floatSizeRowBar
+              anchors.fill: parent
+              anchors.margins: Style.space(2)
+              spacing: Style.space(2)
+
+              Repeater {
+                model: root.floatingSizeOptions
+                delegate: Rectangle {
+                  id: floatSizeCell
+                  required property var modelData
+                  required property int index
+                  readonly property bool isCurrent: Model.normalizeFloatingSize(root.floatingSize) === modelData.id
+                  readonly property bool isHovered: floatSizeMouse.containsMouse || (root.cursorActive && root.cursorIndex === root.floatSizeBase + index)
+
+                  width: Math.floor((floatSizeRowBar.width - Style.space(2) * Math.max(0, root.floatingSizeOptions.length - 1)) / Math.max(1, root.floatingSizeOptions.length))
+                  implicitHeight: floatRatioLabel.implicitHeight + Style.space(10)
+                  radius: Style.cornerRadius
+                  color: isCurrent
+                    ? Util.alpha(Commons.Color.accent, 0.16)
+                    : (isHovered ? Util.alpha(Commons.Color.popups.text, 0.07) : "transparent")
+                  border.width: isCurrent ? 1 : 0
+                  border.color: isCurrent ? Util.alpha(Commons.Color.accent, 0.55) : "transparent"
+
+                  Text {
+                    id: floatRatioLabel
+                    anchors.centerIn: parent
+                    width: parent.width - Style.space(4)
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    text: floatSizeCell.modelData.ratio || ""
+                    color: floatSizeCell.isCurrent ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.78)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.weight: floatSizeCell.isCurrent ? Font.Medium : Font.Normal
+                  }
+
+                  MouseArea {
+                    id: floatSizeMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onEntered: root.hoverRow(root.floatSizeBase + floatSizeCell.index, true)
+                    onClicked: root.setFloatingSize(floatSizeCell.modelData.id, "bar-menu-click")
+                  }
+                }
               }
             }
           }
@@ -750,25 +1014,27 @@ Panel {
 
         PanelSeparator { foreground: Commons.Color.popups.text }
 
-        // 4. 快捷入口 (ACTIONS)
+        // 4. 快捷入口 (ACTIONS — 窄长无边框纵向列表)
         PanelSectionHeader {
-          text: root.t("快捷入口") // text: "快捷入口"
+          text: root.t("快捷入口")
           foreground: Commons.Color.popups.text
         }
 
         Column {
           width: parent.width
-          spacing: Style.spacing.xxs
+          spacing: Style.space(2)
 
           Repeater {
             model: root.actionRows
-            delegate: ActionRow {
+            delegate: CompactTile {
               required property var modelData
               required property int index
+              width: parent.width
               row: modelData
               rowIndex: root.actionBase + index
+              accentHint: modelData.run === "dock" || modelData.run === "titlebar"
               hint: modelData.run === "dock"
-                ? (root.dockAutohide ? root.t("自动隐藏") : root.t("常驻"))
+                ? root.dockVisibilityLabel
                 : (modelData.run === "titlebar"
                    ? (root.titlebarEnabled ? root.t("开启") : root.t("关闭"))
                    : (modelData.hintKey ? (root.actionHints[modelData.hintKey] || "") : ""))
@@ -778,23 +1044,28 @@ Panel {
 
         PanelSeparator { foreground: Commons.Color.popups.text }
 
-        // 5. 系统 (SYSTEM)
+        // 5. 系统 (SYSTEM — 横向无边框工具栏)
         PanelSectionHeader {
-          text: root.t("系统") // text: "系统"
+          text: root.t("系统")
           foreground: Commons.Color.popups.text
         }
 
-        Column {
+        Row {
+          id: systemRowBar
           width: parent.width
-          spacing: Style.spacing.xxs
+          spacing: Style.space(4)
 
           Repeater {
             model: root.systemRows
-            delegate: ActionRow {
+            delegate: CompactTile {
               required property var modelData
               required property int index
+              width: index === 0
+                ? Math.floor((systemRowBar.width - Style.space(4)) * 0.62)
+                : Math.floor((systemRowBar.width - Style.space(4)) * 0.38)
               row: modelData
               rowIndex: root.systemBase + index
+              accentHint: modelData.run === "restore" && root.restoreArmed
               hint: modelData.run === "restore"
                 ? (root.currentMode === "omarchy" ? root.t("当前") : (root.restoreArmed ? root.t("再按一次还原") : ""))
                 : ""
@@ -804,8 +1075,9 @@ Panel {
 
         PanelSeparator { foreground: Commons.Color.popups.text }
 
-        // 6. 打开设置（完整控制；与本菜单功能互通）
-        ActionRow {
+        // 6. 打开设置（与上方保持统一的极简无边框高亮竖线风格）
+        CompactTile {
+          width: parent.width
           row: root.settingsRow
           rowIndex: root.settingsRowIndex
           hint: root.actionHints[root.settingsRow.hintKey] || ""
@@ -814,7 +1086,75 @@ Panel {
     }
   }
 
-  // List row = native Button (hover/cursor/selected fills come from Style state tokens).
+  component CompactTile: Rectangle {
+    id: tileItem
+    property var row: ({})
+    property int rowIndex: -1
+    property string hint: ""
+    property bool accentHint: false
+    readonly property bool isHovered: tileMouse.containsMouse || (root.cursorActive && root.cursorIndex === rowIndex)
+
+    implicitHeight: tileRow.implicitHeight + Style.space(10)
+    radius: Style.cornerRadius
+    color: isHovered ? Style.normalFillFor(Commons.Color.popups.text, Commons.Color.accent) : "transparent"
+
+    // 悬停/键盘焦点左侧高亮竖线
+    Rectangle {
+      visible: tileItem.isHovered
+      width: Style.space(3)
+      height: parent.height - Style.space(8)
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      radius: Style.space(1)
+      color: Commons.Color.accent
+    }
+
+    Row {
+      id: tileRow
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(12)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(8)
+
+      Text {
+        id: tileLabel
+        width: Math.max(0, tileRow.width - (tileHint.visible ? (tileHint.width + tileRow.spacing) : 0))
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        text: (tileItem.row.icon ? (tileItem.row.icon + "  ") : "") + root.t(tileItem.row.label || "")
+        color: Commons.Color.popups.text
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+
+      Text {
+        id: tileHint
+        visible: tileItem.hint !== ""
+        width: Math.min(implicitWidth, Math.floor(tileRow.width * 0.45))
+        horizontalAlignment: Text.AlignRight
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        text: tileItem.hint
+        color: tileItem.accentHint ? Commons.Color.accent : Commons.Color.muted
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    MouseArea {
+      id: tileMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: root.hoverRow(tileItem.rowIndex, true)
+      onClicked: root.runAction(tileItem.row)
+    }
+  }
+
   component ActionRow: Button {
     id: rowItem
     property var row: ({})
@@ -836,15 +1176,13 @@ Panel {
     }
   }
 
-  // Right-aligned caption inside a Button row (e.g. the bound key / count).
   component RowHint: Text {
     textFormat: Text.PlainText
     anchors.right: parent.right
     anchors.rightMargin: Style.spacing.controlPaddingX
     anchors.verticalCenter: parent.verticalCenter
-    color: Qt.darker(Commons.Color.popups.text, 1.4)
+    color: Commons.Color.muted
     font.family: Style.font.family
     font.pixelSize: Style.font.body
   }
-
 }

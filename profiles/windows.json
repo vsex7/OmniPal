@@ -1,7 +1,7 @@
 {
   "id": "windows",
   "name": "Windows 11",
-  "description": "还原 Windows 11 常用快捷键（Alt+F4 关闭窗口、Super+方向键贴靠、Super+E 文件管理器等；锁屏沿用 Omarchy 自带的 Super+Ctrl+L）",
+  "description": "还原 Windows 11 常用快捷键（Alt+F4 关闭窗口、Super+方向键贴靠、Super+E 文件管理器、Super+Alt+V 剪贴板历史等；Super+V 粘贴与 Super+Ctrl+L 锁屏沿用 Omarchy 原生）",
   "version": "1.0.0",
   "display": {
     "icon": "⊞",
@@ -46,7 +46,7 @@
     },
     {
       "action": "clipboard_history",
-      "mod": "SUPER",
+      "mod": "SUPER ALT",
       "key": "V"
     },
     {
@@ -70,6 +70,11 @@
       "key": "Z"
     },
     {
+      "action": "snap_undo",
+      "mod": "SUPER SHIFT",
+      "key": "Z"
+    },
+    {
       "action": "move_window_monitor_left",
       "mod": "SUPER SHIFT",
       "key": "Left"
@@ -90,7 +95,7 @@
       "key": "Right"
     },
     {
-      "action": "screenshot_fullscreen",
+      "action": "screenshot_interactive",
       "mod": "",
       "key": "Print"
     },

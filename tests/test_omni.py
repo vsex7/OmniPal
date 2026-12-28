@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +23,19 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # tests (qmllint, default-bind collisions, fixed-entry freeness). Point
 # OMARCHY_REF at any clone (CI checks out omacom/omarchy); the historical
 # default is the maintainer's local reference clone.
-OMARCHY_REF = Path(os.environ.get("OMARCHY_REF", "/workspace/ref/omarchy"))
+def _resolve_omarchy_ref() -> Path:
+    for cand in (
+        os.environ.get("OMARCHY_REF"),
+        "/usr/share/omarchy",
+        os.environ.get("OMARCHY_PATH"),
+        "/workspace/ref/omarchy",
+    ):
+        if cand and Path(cand).is_dir():
+            return Path(cand)
+    return Path("/usr/share/omarchy")
+
+
+OMARCHY_REF = _resolve_omarchy_ref()
 
 import shutil as _shutil
 # Test isolation: by default, unit tests prepend tests/fakebin to PATH so tests
@@ -57,6 +70,12 @@ def _ensure_global_test_env():
     os.environ["OMNIPAL_RUN_DIR"] = _GLOBAL_TEST_RUN_DIR.name
     os.environ["OMNIPAL_DRY_RUN"] = "1"
     engine_module._resolve_run_dir()
+    # The durable layout ledger lives in the (shared) test config dir; clear
+    # it between tests so one test's workspace bookkeeping cannot leak.
+    try:
+        (Path(_GLOBAL_TEST_CONFIG_DIR.name) / "workspace_layouts_ledger.json").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 def setUpModule():
     _ensure_global_test_env()
@@ -138,7 +157,8 @@ class TestOmniPal(BaseOmniTestCase):
             "omni.cheat-sheet",
             "omni.settings",
             "omni.snap-feedback",
-            "omni.overview"
+            "omni.overview",
+            "omni.cascade-badges",
         ]
         plugins_dir = PROJECT_ROOT / "plugins"
         for p_name in expected_plugins:
@@ -152,6 +172,133 @@ class TestOmniPal(BaseOmniTestCase):
             self.assertEqual(data.get("id"), p_name)
             for ep_type, ep_file in data.get("entryPoints", {}).items():
                 self.assertTrue((p_path / ep_file).exists(), f"Entry point {ep_file} not found in {p_name}")
+
+    def test_cascade_badges_model_and_qml_safety(self):
+        """Executes omni.cascade-badges/Model.js in Node.js and checks QML safety contracts."""
+        plugin_dir = PROJECT_ROOT / "plugins" / "omni.cascade-badges"
+        model_file = plugin_dir / "Model.js"
+        svc_qml = (plugin_dir / "CascadeBadges.qml").read_text(encoding="utf-8")
+        badge_qml = (plugin_dir / "BadgeWindow.qml").read_text(encoding="utf-8")
+
+        self.assertIn("WlrLayer.Bottom", badge_qml)
+        self.assertIn("Text.PlainText", badge_qml)
+        self.assertIn("badgeSize: 42", badge_qml)
+        self.assertIn("width: 28", badge_qml)
+        self.assertIn("height: 28", badge_qml)
+        self.assertNotIn("Style.font.xs", badge_qml)
+        self.assertIn("omni-profile", svc_qml)
+        self.assertIn("--no-warp", svc_qml)
+        self.assertNotIn("hyprctl", svc_qml)
+        self.assertNotIn("Hyprland.dispatch", svc_qml)
+
+        js_code = f"""
+        const fs = require('fs');
+        const vm = require('vm');
+        const content = fs.readFileSync('{model_file}', 'utf-8').replace('.pragma library', '');
+        const ctx = {{}};
+        vm.createContext(ctx);
+        vm.runInContext(content, ctx);
+
+        if (ctx.normalizeWindowAddress('address:0xAbC123') !== '0xAbC123') throw new Error('addr norm');
+        if (ctx.normalizeWindowAddress('bad;rm -rf') !== '') throw new Error('bad addr');
+        const cands = ctx.iconCandidates('', 'antigravity-app');
+        if (cands[0] !== 'antigravity-app' || !cands.includes('antigravity')) throw new Error('cands: ' + JSON.stringify(cands));
+
+        const mon = {{ x: 0, y: 0, width: 2560, height: 1440, reservedLeft: 0, reservedTop: 26, reservedRight: 0, reservedBottom: 0 }};
+        const clients = [
+          {{ address: '0x1', cls: 'google-chrome', title: 'Chrome', workspaceId: 1, at: [393, 143], size: [1582, 989], floating: true, focusHistoryID: 3 }},
+          {{ address: '0x2', cls: 'chatgpt', title: 'ChatGPT', workspaceId: 1, at: [441, 191], size: [1582, 989], floating: true, focusHistoryID: 2 }},
+          {{ address: '0x3', cls: 'command-code', title: 'Code', workspaceId: 1, at: [489, 239], size: [1582, 989], floating: true, focusHistoryID: 1 }},
+          {{ address: '0x4', cls: 'antigravity-app', title: 'AGY', workspaceId: 1, at: [537, 287], size: [1582, 989], floating: true, focusHistoryID: 0 }},
+          {{ address: '0x5', cls: 'polkit-gnome', title: 'Auth', workspaceId: 1, at: [600, 300], size: [400, 260], floating: true, focusHistoryID: 4 }},
+          {{ address: '0x6', cls: 'tiny', title: 'Tiny', workspaceId: 1, at: [600, 300], size: [100, 80], floating: true, focusHistoryID: 5 }},
+          {{ address: '0x7', cls: 'edge-win', title: 'Edge', workspaceId: 1, at: [960, 200], size: [1590, 800], floating: true, focusHistoryID: 6 }},
+          {{ address: '0x8', cls: 'tiled-win', title: 'Tiled', workspaceId: 1, at: [0, 26], size: [1200, 1400], floating: false, focusHistoryID: 7 }},
+        ];
+        const badges = ctx.computeBadges(clients, mon, 1);
+        if (badges.length !== 4) throw new Error('expected 4 badges, got ' + badges.length);
+        const byAddr = Object.fromEntries(badges.map(b => [b.address, b]));
+        if (byAddr['0x1'].x !== 1983 || byAddr['0x1'].y !== 145) throw new Error('0x1 pos: ' + JSON.stringify(byAddr['0x1']));
+        if (byAddr['0x4'].x !== 2127 || byAddr['0x4'].y !== 289 || !byAddr['0x4'].focused) throw new Error('0x4 pos: ' + JSON.stringify(byAddr['0x4']));
+
+        const fsRes = ctx.computeBadges(clients.concat([{{ address: '0x9', cls: 'mpv', workspaceId: 1, at: [0, 0], size: [2560, 1440], floating: true, fullscreen: 2 }}]), mon, 1);
+        if (fsRes.length !== 0) throw new Error('fullscreen should hide badges');
+
+        const samePos = [
+          {{ address: '0xa', cls: 'a', workspaceId: 1, at: [400, 200], size: [800, 600], floating: true, focusHistoryID: 0 }},
+          {{ address: '0xb', cls: 'b', workspaceId: 1, at: [400, 200], size: [800, 600], floating: true, focusHistoryID: 1 }},
+        ];
+        const nudged = ctx.computeBadges(samePos, mon, 1);
+        if (nudged.length !== 2 || nudged[0].y === nudged[1].y) throw new Error('collision nudge failed: ' + JSON.stringify(nudged));
+        """
+        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node execution error: {res.stderr}")
+
+    def test_window_action_focus_raises_floating_window(self):
+        """window_action('focus', ...) focuses and raises floating windows to top, with fallback."""
+        from unittest.mock import patch
+        e = self.engine
+        dispatches = []
+        evals = []
+
+        def fake_dispatch(lua_cmd, legacy_args):
+            dispatches.append((lua_cmd, legacy_args))
+            return True
+
+        def fake_eval(lua_code):
+            evals.append(lua_code)
+            return True
+
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0"))
+
+        self.assertEqual(len(dispatches), 1)
+        self.assertEqual(dispatches[0][0], 'hl.dsp.focus({ window = "address:0x55ca01e262a0" })')
+        self.assertEqual(dispatches[0][1], ["focuswindow", "address:0x55ca01e262a0"])
+        self.assertEqual(len(evals), 1)
+        self.assertIn('hl.get_window("address:0x55ca01e262a0")', evals[0])
+        self.assertIn("w.floating", evals[0])
+        self.assertIn('alter_zorder({ mode = "top", window = w })', evals[0])
+
+        # Fallback to _hypr_dispatch alter_zorder when _eval_lua returns False
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", return_value=False):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0"))
+        self.assertEqual(len(dispatches), 2)
+        self.assertIn('alter_zorder({ mode = "top", window = "address:0x55ca01e262a0" })', dispatches[1][0])
+        self.assertEqual(dispatches[1][1], ["alterzorder", "top,address:0x55ca01e262a0"])
+
+        # When focus itself fails, do not raise
+        evals.clear()
+        with patch.object(e, "_hypr_dispatch", return_value=False), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertFalse(e.window_action("focus", "0x55ca01e262a0"))
+        self.assertEqual(evals, [])
+
+        # no_warp=True uses atomic _eval_lua with cursor.no_warps guard and restore
+        evals.clear()
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0", no_warp=True))
+        self.assertEqual(dispatches, [])
+        self.assertEqual(len(evals), 1)
+        self.assertIn('hl.get_config("cursor.no_warps")', evals[0])
+        self.assertIn("no_warps = true", evals[0])
+        self.assertIn("pcall(function()", evals[0])
+        self.assertIn("hl.dsp.focus", evals[0])
+        self.assertIn("alter_zorder", evals[0])
+        self.assertIn("no_warps = prev", evals[0])
+
+        # Fallback to _hypr_dispatch when _eval_lua fails in no_warp mode
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", return_value=False):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0", no_warp=True))
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(dispatches[0][1], ["focuswindow", "address:0x55ca01e262a0"])
 
     def test_hard_stop_compliance(self):
         """Ensures that engine runtime state files are strictly confined to tmpfs (/run/user/)."""
@@ -193,6 +340,7 @@ class TestOmniPal(BaseOmniTestCase):
         self.assertIn("switch_mac_ms", metrics)
         self.assertIn("restore_ms", metrics)
         self.assertIn("state_write_ms", metrics)
+        self.assertIs(metrics.get("dry_run"), True)
 
     def test_doctor_diagnostics(self):
         """Validates doctor diagnostic engine reports structured health metrics."""
@@ -427,7 +575,7 @@ class TestOmniPal(BaseOmniTestCase):
     def test_compositor_mutation_dry_run(self):
         """Tests can execute Engine code without sending Lua to the live compositor."""
         from unittest.mock import patch
-        with patch("engine.engine.subprocess.run", side_effect=AssertionError("live eval attempted")):
+        with patch("engine.omnipal.hypr_ipc.subprocess.run", side_effect=AssertionError("live eval attempted")):
             self.assertTrue(self.engine._eval_lua("hl.unbind('SUPER + X')"))
 
     def test_snap_model_and_dimensions(self):
@@ -468,7 +616,12 @@ class TestOmniPal(BaseOmniTestCase):
         layouts = self.engine.get_snap_layouts()
         self.assertEqual(len(zones), len(schema_data["zones"]))
         self.assertEqual(len(layouts), len(schema_data["templates"]))
+        # Construction is read-only; the HUD cache is written lazily when a
+        # snap actually summons the HUD (or explicitly on demand).
+        self.engine._write_snap_layouts_cache()
         self.assertTrue(SNAP_LAYOUTS_FILE.exists())
+        cached = json.loads(SNAP_LAYOUTS_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(len(cached["templates"]), len(schema_data["templates"]))
 
     def test_snap_unfloat_restore(self):
         """Validates that snap('restore') safely un-floats window back into tiling tree instead of forcing coordinates."""
@@ -823,20 +976,24 @@ class TestWindowPolicyAndModeIndicator(BaseOmniTestCase):
 
     def test_tiled_disables_float_rules_without_reload(self):
         from engine.engine import APPLIED_WINDOW_MODE_FILE
-        import engine.engine as E
         self.engine._write_state("windows", 1)
         APPLIED_WINDOW_MODE_FILE.write_text("floating", encoding="utf-8")
-        calls, orig = [], (self.engine._reload_config_only, _engine_core.find_socket2_path)
+        self.engine._saved_workspace_layouts = {"1": "dwindle"}
+        calls = []
+        orig = (self.engine._reload_config_only, self.engine._eval_lua_strict, _engine_core.find_socket2_path)
         try:
-            self.engine._reload_config_only = lambda timeout=3.0: calls.append("reload") or True
-            self.engine._eval_lua_strict = lambda code: calls.append(code) or True
-            self.engine._unfloat_existing_windows = lambda: None
-            _engine_core.find_socket2_path = lambda: Path("/")
-            self.assertTrue(self.engine._apply_window_policy(force=True))
+            with tempfile.TemporaryDirectory() as tmp_state:
+                self.engine._reload_config_only = lambda timeout=3.0: calls.append("reload") or True
+                self.engine._eval_lua_strict = lambda code: calls.append(code) or True
+                _engine_core.find_socket2_path = lambda: Path("/")
+                with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp_state}):
+                    self.assertTrue(self.engine._apply_window_policy(force=True))
             self.assertNotIn("reload", calls)
-            self.assertTrue(any("set_enabled(false)" in c for c in calls))
+            self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "dwindle" })' in c for c in calls))
+            self.assertEqual(self.engine._get_applied_window_mode(), "tiled")
         finally:
-            self.engine._reload_config_only, _engine_core.find_socket2_path = orig
+            self.engine._reload_config_only, self.engine._eval_lua_strict, _engine_core.find_socket2_path = orig
+            self.engine._saved_workspace_layouts = {}
             self.engine._write_state("omarchy", 0)
             APPLIED_WINDOW_MODE_FILE.write_text("tiled", encoding="utf-8")
 
@@ -979,7 +1136,7 @@ class TestWindowPolicyAndModeIndicator(BaseOmniTestCase):
         self.assertIn("KeyboardPanel", content)
         self.assertIn("BarIconButton", content)
         self.assertIn("IpcHandler", content)
-        self.assertNotIn("ShellIpc", content)  # absent on Omarchy 4.0.4
+        self.assertNotIn("ShellIpc", content)  # plugins standardize on Quickshell IpcHandler
         self.assertNotIn("PopupCard", content)
         self.assertIn("effectiveWindowMode", content)
         self.assertIn("compositorConnected", content)
@@ -987,7 +1144,7 @@ class TestWindowPolicyAndModeIndicator(BaseOmniTestCase):
         self.assertIn("getEffectiveWindowMode", content)
         for present in ("windowPolicy", "policyOptions", "setPolicy", "getWindowPolicy(): string",
                         "setWindowPolicy(policy: string): void", "policyOverridden", "已覆盖 · ",
-                        "omni-profile window-policy set ", "policyBase", '"当前"'):
+                        '"omni-profile", "window-policy", "set", norm', '"scrolling"', "policyBase", '"当前"'):
             self.assertIn(present, content, present)
         for gone in ("切换下一模式", 'run: "cycle"'):
             self.assertNotIn(gone, content, gone)
@@ -1005,18 +1162,43 @@ class TestWindowPolicyAndModeIndicator(BaseOmniTestCase):
         self.assertEqual(data["entryPoints"]["barWidget"], "BarWidget.qml")
 
     def test_floating_window_policy_enforcement(self):
-        """Validates that _apply_window_policy follows the mode's window_mode and floats/unfloats cleanly."""
+        """Validates that _apply_window_policy delegates floating/scrolling/tiled to o.workspace_mode."""
+        from engine.omnipal import paths as _paths
         e = OmniPalEngine(PROJECT_ROOT)
-        e._eval_lua = lambda code: True
-        e._write_state("mac", 0)
-        self.assertTrue(e._apply_window_policy(force=True))
-        self.assertEqual(e._get_applied_window_mode(), "floating")
-        e._float_existing_windows()
-        e._write_state("windows", 0)
-        e._eval_lua_strict = lambda code: True
-        self.assertTrue(e._apply_window_policy(force=True))
-        self.assertEqual(e._get_applied_window_mode(), "tiled")
-        e._write_state("omarchy", 0)
+        with tempfile.TemporaryDirectory() as tmp_state:
+            fd, sock_path = tempfile.mkstemp(prefix="omnipal-fake-sock-")
+            os.close(fd)
+            orig_sock = _engine_core.find_socket2_path
+            _engine_core.find_socket2_path = lambda: Path(sock_path)
+            evals = []
+            strict_evals = []
+            e._eval_lua = lambda code: evals.append(code) or True
+            e._eval_lua_strict = lambda code: strict_evals.append(code) or True
+            e.get_active_workspace_info = lambda: {"id": 1}
+            e._default_workspace_layout = lambda: "dwindle"
+            e._ensure_hyprbars_if_floating = lambda: None
+            try:
+                with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp_state}):
+                    e._write_state("mac", 0)
+                    self.assertTrue(e._apply_window_policy(force=True))
+                    self.assertEqual(e._get_applied_window_mode(), "floating")
+                    self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "floating" })' in c for c in evals))
+                    lua_file = Path(tmp_state) / "omarchy" / "workspace-layouts" / "1.lua"
+                    self.assertTrue(lua_file.exists())
+                    self.assertIn('mode = "floating"', lua_file.read_text(encoding="utf-8"))
+                    self.assertEqual(e._saved_workspace_layouts, {"1": "dwindle"})
+                    self.assertFalse((_paths.RUN_DIR / "floated_by_omnipal.json").exists())
+
+                    e._write_state("windows", 0)
+                    self.assertTrue(e._apply_window_policy(force=True))
+                    self.assertEqual(e._get_applied_window_mode(), "tiled")
+                    self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "dwindle" })' in c for c in strict_evals))
+                    self.assertFalse(lua_file.exists())
+                    self.assertEqual(e._saved_workspace_layouts, {})
+                    e._write_state("omarchy", 0)
+            finally:
+                _engine_core.find_socket2_path = orig_sock
+                Path(sock_path).unlink(missing_ok=True)
 
     def test_special_window_classification(self):
         """Verifies exclusion and classification of PiP, scratchpad, micro-windows, and dialogs."""
@@ -1075,107 +1257,82 @@ class TestWindowPolicyAndModeIndicator(BaseOmniTestCase):
         self.assertFalse(skip)
         self.assertFalse(is_dlg)
 
-    def test_golden_cascade_monitor_aware_lua(self):
-        """Verifies that _apply_golden_cascade_geometry generates monitor-aware Lua code."""
+    def test_scrolling_delegation_and_lua_sync_only_on_success(self):
+        """scrolling policy uses o.workspace_mode and only writes .lua state after Lua succeeds."""
         e = OmniPalEngine(PROJECT_ROOT)
-        captured_lua = []
-        e._eval_lua = lambda code: captured_lua.append(code) or True
+        with tempfile.TemporaryDirectory() as tmp_state:
+            fd, sock_path = tempfile.mkstemp(prefix="omnipal-fake-sock-")
+            os.close(fd)
+            orig_sock = _engine_core.find_socket2_path
+            _engine_core.find_socket2_path = lambda: Path(sock_path)
+            e.get_active_workspace_info = lambda: {"id": 2}
+            e._default_workspace_layout = lambda: "dwindle"
+            lua_file = Path(tmp_state) / "omarchy" / "workspace-layouts" / "2.lua"
+            try:
+                with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp_state}):
+                    # 1. Compositor Lua fails -> .lua file must NOT be written, saved layout rolled back
+                    e._eval_lua = lambda code: False
+                    e._write_state("windows", 0, policy="scrolling")
+                    self.assertFalse(e._apply_window_policy(force=True))
+                    self.assertFalse(lua_file.exists())
+                    self.assertNotIn("2", e._saved_workspace_layouts)
 
-        # Test with monitor dict
-        mon_dict = {"x": 2560, "y": 0, "width": 1920, "height": 1080, "reserved": [0, 26, 0, 0]}
-        e._apply_golden_cascade_geometry("0x1234", step=2, is_dialog=False, monitor=mon_dict)
-        self.assertEqual(len(captured_lua), 1)
-        code = captured_lua[0]
-        self.assertIn("target_mon = { x = 2560, y = 0, width = 1920, height = 1080", code)
-        self.assertIn("hl.get_monitors", code)
-        self.assertIn("hl.get_windows", code)
-        self.assertIn("win.monitor", code)
-        self.assertIn("hl.dsp.window.resize", code)
-        self.assertIn("hl.dsp.window.move", code)
+                    # 2. Compositor Lua succeeds -> .lua file written and state persisted
+                    evals = []
+                    e._eval_lua = lambda code: evals.append(code) or True
+                    self.assertTrue(e._apply_window_policy(force=True))
+                    self.assertTrue(any('o.workspace_mode({ workspace = "2", mode = "scrolling" })' in c for c in evals))
+                    self.assertTrue(lua_file.exists())
+                    self.assertIn('mode = "scrolling"', lua_file.read_text(encoding="utf-8"))
+                    self.assertEqual(e._saved_workspace_layouts.get("2"), "dwindle")
 
-        # Test with dialog (should set is_dialog=1 and include center dispatch)
-        captured_lua.clear()
-        e._apply_golden_cascade_geometry("0x5678", step=0, is_dialog=True, monitor="DP-2")
-        self.assertEqual(len(captured_lua), 1)
-        dlg_code = captured_lua[0]
-        self.assertIn('target_mon = "DP-2"', dlg_code)
-        self.assertIn("is_dialog = 1", dlg_code)
-        self.assertIn("hl.dsp.window.center", dlg_code)
+                    # 3. Restore keeps global scrolling policy; follow-profile/teardown restores layout and removes .lua
+                    e._eval_lua_strict = lambda code: True
+                    self.assertTrue(e.restore(sync_persistence=False))
+                    self.assertTrue(lua_file.exists())
+                    self.assertTrue(e.set_window_policy("follow-profile", sync_persistence=False))
+                    self.assertFalse(lua_file.exists())
+                    self.assertEqual(e._saved_workspace_layouts, {})
+            finally:
+                _engine_core.find_socket2_path = orig_sock
+                Path(sock_path).unlink(missing_ok=True)
 
-    def test_float_existing_windows_skips_special_and_centers_dialogs(self):
-        """Validates that _float_existing_windows skips PiP, scratchpad, micro-windows, and centers dialogs."""
+    def test_no_openwindow_cascade_and_no_floated_file(self):
+        """Daemon must not run legacy openwindow>> cascade logic or write floated_by_omnipal.json."""
+        daemon_src = (PROJECT_ROOT / "engine" / "omnipal" / "daemon.py").read_text(encoding="utf-8")
+        self.assertNotIn("openwindow>>", daemon_src)
+        self.assertNotIn("floated_by_omnipal", daemon_src)
+        self.assertFalse(hasattr(self.engine, "_float_existing_windows"))
+        self.assertFalse(hasattr(self.engine, "_apply_golden_cascade_geometry"))
+        self.assertFalse(hasattr(self.engine, "_unfloat_existing_windows"))
+        self.assertFalse(hasattr(self.engine, "_save_floated_addrs"))
+        self.assertFalse(hasattr(self.engine, "_disable_float_rules"))
+
+    def test_restore_and_teardown_restore_all_saved_workspaces(self):
+        """restore()/teardown() restore every modified workspace, even when another workspace is active."""
         e = OmniPalEngine(PROJECT_ROOT)
-        fake_clients = [
-            # 1. Normal window -> cascaded
-            {"address": "0x111", "mapped": True, "hidden": False, "class": "firefox", "title": "Web", "workspace": {"id": 1, "name": "1"}, "size": [1000, 700], "floating": False, "pinned": False, "fullscreen": 0, "monitor": 0},
-            # 2. PiP window -> skipped
-            {"address": "0x222", "mapped": True, "hidden": False, "class": "google-chrome", "title": "Picture-in-Picture", "workspace": {"id": 1, "name": "1"}, "size": [400, 300], "floating": True, "pinned": False, "fullscreen": 0, "monitor": 0},
-            # 3. Scratchpad window -> skipped
-            {"address": "0x333", "mapped": True, "hidden": False, "class": "kitty", "title": "scratch", "workspace": {"id": -98, "name": "special:scratchpad"}, "size": [800, 600], "floating": True, "pinned": False, "fullscreen": 0, "monitor": 0},
-            # 4. Micro window -> skipped
-            {"address": "0x444", "mapped": True, "hidden": False, "class": "app", "title": "tip", "workspace": {"id": 1, "name": "1"}, "size": [120, 80], "floating": True, "pinned": False, "fullscreen": 0, "monitor": 0},
-            # 5. Dialog window -> centered
-            {"address": "0x555", "mapped": True, "hidden": False, "class": "polkit-gnome", "title": "Authentication", "workspace": {"id": 1, "name": "1"}, "size": [450, 300], "floating": True, "pinned": False, "fullscreen": 0, "monitor": 0},
-        ]
-
-        calls = []
-        e.get_windows = lambda: fake_clients
-        e._apply_golden_cascade_geometry = lambda addr, step=0, is_dialog=False, monitor=None, **kw: calls.append({
-            "addr": addr, "step": step, "is_dialog": is_dialog, "monitor": monitor
-        })
-
-        e._float_existing_windows()
-
-        # Only the tiled 0x111 is processed; already-floating windows (incl. the dialog) keep
-        # their own size and position.
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["addr"], "0x111")
-        self.assertFalse(calls[0]["is_dialog"])
-        self.assertEqual(calls[0]["step"], 0)
-
-        # A tiled dialog is still floated + centered
-        fake_clients[4]["floating"] = False
-        calls.clear()
-        e._float_existing_windows()
-        self.assertEqual([c["addr"] for c in calls], ["0x111", "0x555"])
-        self.assertTrue(calls[1]["is_dialog"])
-
-    def test_unfloat_existing_windows(self):
-        """Validates that _unfloat_existing_windows unfloats normal windows in active workspace while preserving special windows."""
-        e = OmniPalEngine(PROJECT_ROOT)
-        fake_clients = [
-            # Normal floating window in active workspace 1 -> should unfloat
-            {"address": "0xaaa", "mapped": True, "hidden": False, "class": "kitty", "title": "Terminal", "workspace": {"id": 1, "name": "1"}, "floating": True, "pinned": False, "fullscreen": 0, "size": [800, 600]},
-            # Dialog window in active workspace 1 -> keep floating
-            {"address": "0xbbb", "mapped": True, "hidden": False, "class": "polkit", "title": "Prompt", "workspace": {"id": 1, "name": "1"}, "floating": True, "pinned": False, "fullscreen": 0, "size": [400, 300]},
-            # PiP window in active workspace 1 -> keep floating
-            {"address": "0xccc", "mapped": True, "hidden": False, "class": "pip", "title": "Video", "workspace": {"id": 1, "name": "1"}, "floating": True, "pinned": False, "fullscreen": 0, "size": [400, 300]},
-            # Pinned window -> keep floating
-            {"address": "0xddd", "mapped": True, "hidden": False, "class": "notes", "title": "Notes", "workspace": {"id": 1, "name": "1"}, "floating": True, "pinned": True, "fullscreen": 0, "size": [500, 400]},
-            # Fullscreen window -> keep
-            {"address": "0xeee", "mapped": True, "hidden": False, "class": "vlc", "title": "Movie", "workspace": {"id": 1, "name": "1"}, "floating": True, "pinned": False, "fullscreen": 1, "size": [1920, 1080]},
-            # Already tiled window -> skip
-            {"address": "0xfff", "mapped": True, "hidden": False, "class": "editor", "title": "Code", "workspace": {"id": 1, "name": "1"}, "floating": False, "pinned": False, "fullscreen": 0, "size": [800, 600]},
-        ]
-
-        e.get_windows = lambda: fake_clients
-        captured_lua = []
-        e._eval_lua_strict = lambda code: captured_lua.append(code) or True
-        # OmniPal only unfloats windows it floated itself
-        e._save_floated_addrs(["0xaaa", "0xbbb", "0xccc"])
-
-        e._unfloat_existing_windows()
-
-        self.assertEqual(len(captured_lua), 1)
-        code = captured_lua[0]
-        # Only 0xaaa should be unfloated!
-        self.assertIn("0xaaa", code)
-        self.assertIn('action = "off"', code)
-        self.assertNotIn("0xbbb", code)
-        self.assertNotIn("0xccc", code)
-        self.assertNotIn("0xddd", code)
-        self.assertNotIn("0xeee", code)
-        self.assertNotIn("0xfff", code)
+        with tempfile.TemporaryDirectory() as tmp_state:
+            layouts = Path(tmp_state) / "omarchy" / "workspace-layouts"
+            layouts.mkdir(parents=True)
+            (layouts / "1.lua").write_text('o.workspace_mode({ workspace = "1", mode = "floating" })\n', encoding="utf-8")
+            (layouts / "3.lua").write_text('o.workspace_mode({ workspace = "3", mode = "floating" })\n', encoding="utf-8")
+            e._saved_workspace_layouts = {"1": "dwindle", "3": "scrolling"}
+            e._set_applied_window_mode("floating")
+            e._default_workspace_layout = lambda: "dwindle"
+            e.get_active_workspace_info = lambda: {"id": 2}
+            strict_calls = []
+            e._eval_lua = lambda code: True
+            e._eval_lua_strict = lambda code: strict_calls.append(code) or True
+            with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp_state}):
+                e.window_policy = "floating"
+                self.assertTrue(e.teardown())
+            self.assertTrue(strict_calls)
+            self.assertIn('workspace = "1", mode = "dwindle"', strict_calls[0])
+            self.assertIn('workspace = "3", mode = "scrolling"', strict_calls[0])
+            self.assertFalse((layouts / "1.lua").exists())
+            self.assertIn('mode = "scrolling"', (layouts / "3.lua").read_text(encoding="utf-8"))
+            self.assertEqual(e._saved_workspace_layouts, {})
+            self.assertEqual(e._get_applied_window_mode(), "tiled")
 
     def test_qml_syntax_via_qmllint(self):
         """Lints every plugin QML against the Omarchy shell (qs.*) + Quickshell stubs."""
@@ -1364,8 +1521,6 @@ class TestDoctorInstallCheck(unittest.TestCase):
         pdir.mkdir(parents=True)
         for src in sorted((self.root / "plugins").glob("omni.*")):
             (pdir / src.name).symlink_to(src)
-        # install.sh also links plugins/shared (plugin ../shared/* links need it)
-        (pdir / "shared").symlink_to(self.root / "plugins" / "shared")
         return pdir
 
     def test_fresh_home_reports_missing_with_reinstall_fix(self):
@@ -1379,7 +1534,11 @@ class TestDoctorInstallCheck(unittest.TestCase):
         self._install_links()
         info = self.engine.check_installation(home=self.home)
         self.assertEqual(info["cli"], "ok")
+        self.assertTrue(info["tokens_in_sync"])
         self.assertEqual(info["problems"], [])
+        # Zero symlinks inside plugins/omni.*
+        for p_dir in (self.root / "plugins").glob("omni.*"):
+            self.assertEqual([p for p in p_dir.rglob("*") if p.is_symlink()], [], p_dir.name)
 
     def test_broken_plugin_link_detected(self):
         pdir = self._install_links()
@@ -1390,6 +1549,30 @@ class TestDoctorInstallCheck(unittest.TestCase):
         self.assertEqual(info["plugins"][victim.name], "broken")
         self.assertEqual(len(info["problems"]), 1)
 
+    def test_legacy_shared_symlink_detected_and_fixed(self):
+        pdir = self._install_links()
+        legacy = pdir / "shared"
+        legacy.symlink_to(self.root / "plugins" / "shared")
+        info = self.engine.check_installation(home=self.home, fix=False)
+        self.assertTrue(any("Legacy shared symlink" in p["problem"] for p in info["problems"]))
+        self.assertTrue(legacy.is_symlink())
+        fixed = self.engine.check_installation(home=self.home, fix=True)
+        self.assertEqual(fixed["problems"], [])
+        self.assertFalse(legacy.is_symlink())
+
+    def test_symlink_inside_plugin_dir_detected(self):
+        from engine.omnipal.profiles import check_plugin_shared_files
+        with tempfile.TemporaryDirectory() as tmp_root:
+            tr = Path(tmp_root)
+            (tr / "plugins" / "shared").mkdir(parents=True)
+            (tr / "plugins" / "shared" / "I18n.js").write_text("// ok\n", encoding="utf-8")
+            pdir = tr / "plugins" / "omni.demo"
+            pdir.mkdir(parents=True)
+            (pdir / "I18n.js").symlink_to(tr / "plugins" / "shared" / "I18n.js")
+            sym_bad, sync_bad = check_plugin_shared_files(tr)
+            self.assertIn("omni.demo/I18n.js", sym_bad)
+            self.assertIn("omni.demo/I18n.js", sync_bad)
+
 
 class TestSettingsCounts(unittest.TestCase):
     def test_settings_panel_has_no_hardcoded_mode_metadata(self):
@@ -1397,7 +1580,7 @@ class TestSettingsCounts(unittest.TestCase):
         import re
         qml = (PROJECT_ROOT / "plugins" / "omni.settings" / "SettingsPanel.qml").read_text(encoding="utf-8")
         self.assertRegex(qml, r"property var modeItems:\s*\[\s*\]")
-        self.assertIn('"omni-profile", "list", "--json"', qml)
+        self.assertIn('["list", "--json"]', qml)
         for mid in ("windows", "mac"):
             prof = json.loads((PROJECT_ROOT / "profiles" / f"{mid}.json").read_text(encoding="utf-8"))
             self.assertNotIn(prof["name"], qml, mid)
@@ -1582,6 +1765,32 @@ class TestCheatSheetHighlight(unittest.TestCase):
         a, b = json.loads(out)
         self.assertEqual(a, '关闭 &lt;窗口&gt; <b><font color="#e2a03f">Clo</font></b>se')
         self.assertEqual(b, "abc")
+
+    def test_build_matrix_groups_merges_and_filters(self):
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        js = PROJECT_ROOT / "plugins" / "omni.cheat-sheet" / "CheatSheetData.js"
+        script = (
+            "const fs=require('fs');eval(fs.readFileSync(process.argv[1],'utf8').replace('.pragma library',''));"
+            "const win=[{action:'close_window',key:'ALT + F4',name:'关闭当前窗口',category:'window'}];"
+            "const mac=[{action:'close_window',key:'SUPER + Q',name:'关闭当前窗口',category:'window'}];"
+            "const oma=[{action:'close_window',key:'SUPER + Q / SUPER + W',name:'关闭当前窗口',category:'window'}];"
+            "const all=buildMatrixGroups(win,mac,oma,'','zh');"
+            "const hit=buildMatrixGroups(win,mac,oma,'F4','zh');"
+            "const miss=buildMatrixGroups(win,mac,oma,'nonexistent','zh');"
+            "console.log(JSON.stringify({all,hit,miss,combos:splitComboGroups('SUPER + Q / SUPER + W')}));"
+        )
+        out = subprocess.run(["node", "-e", script, str(js)], capture_output=True, text=True, check=True).stdout
+        res = json.loads(out)
+        self.assertEqual(res["all"]["count"], 1)
+        row = res["all"]["groups"][0]["items"][0]
+        self.assertEqual(row["winKey"], "ALT + F4")
+        self.assertEqual(row["macKey"], "SUPER + Q")
+        self.assertEqual(row["omaKey"], "SUPER + Q / SUPER + W")
+        self.assertEqual(res["hit"]["count"], 1)
+        self.assertEqual(res["miss"]["count"], 0)
+        self.assertEqual(res["combos"], [["SUPER", "Q"], ["SUPER", "W"]])
 
 
 class TestAppRulesExportImport(unittest.TestCase):
@@ -1769,14 +1978,13 @@ class TestForwardShortcut(unittest.TestCase):
         self.assertEqual(data.get("target_window"), "0x1234")
 
     def test_snap_target_address_injection_safety(self):
-        """Ensures snap validates target_address with strict regex, dropping malicious Lua injections."""
-        from engine.engine import SNAP_FILE
+        """Ensures snap rejects invalid target_address upfront without writing SNAP_FILE."""
+        from engine.omnipal import paths as _paths
+        _paths.SNAP_FILE.unlink(missing_ok=True)
         malicious_input = "'; os.execute('echo pwned'); --"
         res = self.engine.snap("left", target_address=malicious_input, no_hud=True)
-        self.assertTrue(SNAP_FILE.exists())
-        data = json.loads(SNAP_FILE.read_text(encoding="utf-8"))
-        self.assertIsNone(data.get("target_window"))
-        self.assertNotIn("pwned", str(data))
+        self.assertFalse(res)
+        self.assertFalse(_paths.SNAP_FILE.exists())
 
     def test_omni_profile_cheatsheet_nonexistent_exit_code(self):
         """Verifies omni-profile cheatsheet with unknown mode exits with code 2 and stderr message."""
@@ -1787,7 +1995,7 @@ class TestForwardShortcut(unittest.TestCase):
         self.assertIn("nonexistent_profile_xyz", res.stderr)
 
     def test_snapshot_baseline_bindings(self):
-        """Verifies that _snapshot_baseline_bindings captures overlapping profile/action bindings and caches them."""
+        """Verifies that _snapshot_baseline_bindings captures overlapping bindings as lists per combo."""
         mock_binds = [
             {
                 "modmask": 64,
@@ -1811,6 +2019,13 @@ class TestForwardShortcut(unittest.TestCase):
                 "description": "Custom Close"
             },
             {
+                "modmask": 8,
+                "key": "F4",
+                "dispatcher": "killactive",
+                "arg": "",
+                "description": "Secondary Close"
+            },
+            {
                 "modmask": 65,
                 "key": "F12",
                 "dispatcher": "exec",
@@ -1819,31 +2034,37 @@ class TestForwardShortcut(unittest.TestCase):
             }
         ]
         from unittest.mock import patch
-        with patch("subprocess.run") as mock_run:
+        with patch("engine.omnipal.hypr_ipc.subprocess.run") as mock_run:
             mock_run.return_value = subprocess.CompletedProcess(
                 args=["hyprctl", "binds", "-j"],
                 returncode=0,
                 stdout=json.dumps(mock_binds)
             )
             self.engine.baseline_bindings = {}
+            # No own overlay in this scenario: only fixed entries are excluded.
+            self.engine._get_active_overlay = lambda: []
             captured = self.engine._snapshot_baseline_bindings(force=True)
 
             self.assertIn("SUPER + SPACE", captured)
-            self.assertEqual(captured["SUPER + SPACE"]["description"], "User Custom Launcher")
-            self.assertEqual(captured["SUPER + SPACE"]["arg"], "1234")
+            self.assertIsInstance(captured["SUPER + SPACE"], list)
+            self.assertEqual(captured["SUPER + SPACE"][0]["description"], "User Custom Launcher")
+            self.assertEqual(captured["SUPER + SPACE"][0]["arg"], "1234")
 
             self.assertIn("SUPER + W", captured)
             self.assertIn("ALT + F4", captured)
-            self.assertEqual(captured["ALT + F4"]["dispatcher"], "exec")
+            self.assertEqual(len(captured["ALT + F4"]), 2)
+            self.assertEqual(captured["ALT + F4"][0]["dispatcher"], "exec")
+            self.assertEqual(captured["ALT + F4"][1]["dispatcher"], "killactive")
 
             # Irrelevant F12 does not overlap with any profile or action catalog item
             self.assertNotIn("SUPER + SHIFT + F12", captured)
 
             # Check that BASELINE_FILE was written
-            from engine.engine import BASELINE_FILE
-            self.assertTrue(BASELINE_FILE.exists())
-            cached_data = json.loads(BASELINE_FILE.read_text(encoding="utf-8"))
+            from engine.omnipal import paths as _paths
+            self.assertTrue(_paths.BASELINE_FILE.exists())
+            cached_data = json.loads(_paths.BASELINE_FILE.read_text(encoding="utf-8"))
             self.assertIn("SUPER + SPACE", cached_data)
+            self.assertIsInstance(cached_data["SUPER + SPACE"], list)
 
     def test_dynamic_restore_generation_and_fallback(self):
         """Validates that restore() uses dynamic Lua when snapshot is present, falling back to baseline when absent."""
@@ -1923,24 +2144,15 @@ class TestForwardShortcut(unittest.TestCase):
             self.assertTrue(any("fn_7777" in lua for lua in eval_history))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestSettingsPanelKeys(unittest.TestCase):
-    """Settings panel destructive keys need confirm; mode switch is undoable; Shift+Tab goes back."""
+    """Settings panel is streamlined to persistence + app rules; Esc closes."""
     def setUp(self):
         self.qml = (PROJECT_ROOT / "plugins" / "omni.settings" / "SettingsPanel.qml").read_text(encoding="utf-8")
 
-    def test_restore_requires_shift_and_confirm(self):
-        self.assertRegex(self.qml, r"Qt\.Key_R && \(event\.modifiers & Qt\.ShiftModifier\)\)\s*\{\s*root\.askRestore\(\)")
-        self.assertIn("ConfirmDialog {", self.qml)
-        self.assertNotRegex(self.qml, r"onClicked:\s*root\.(restoreNative|resetStats)\(\)")
-
-    def test_mode_switch_undo_and_backtab(self):
-        self.assertIn("root.switchModeWithUndo(root.modeItems[num].id)", self.qml)
-        self.assertIn("Qt.Key_U", self.qml)
-        self.assertIn("Qt.Key_Backtab", self.qml)
+    def test_escape_closes_and_redundant_controls_removed(self):
+        self.assertIn("Qt.Key_Escape", self.qml)
+        for gone in ("ConfirmDialog {", "policyGroup", "titlebarToggleProc", "openSnapLayouts", "openCheatSheet", '["选项", "规则"]'):
+            self.assertNotIn(gone, self.qml, gone)
 
     def test_manifests_declare_min_omarchy(self):
         for mf in (PROJECT_ROOT / "plugins").glob("omni.*/manifest.json"):
@@ -2009,12 +2221,11 @@ class TestUxSafetyRound2(unittest.TestCase):
         self.assertIn("interval: Safety.CONFIRM_MS", qml)
         self.assertIn("Safety.CLOSE_AGAIN_TEXT", qml)
 
-    def test_overview_number_range_matches_settings(self):
+    def test_overview_number_range(self):
         qml = self.read("omni.overview/Overview.qml")
         self.assertIn("event.key <= Qt.Key_9", qml)
         self.assertNotIn("Qt.Key_8", qml)
         self.assertNotIn("(i < 8)", self.read("omni.overview/Model.js"))
-        self.assertIn("num < 9", self.read("omni.settings/SettingsPanel.qml"))
 
     def test_mode_indicator_switch_is_undoable(self):
         qml = self.read("omni.mode-indicator/BarWidget.qml")
@@ -2231,12 +2442,14 @@ class TestAutoSwitchState(unittest.TestCase):
         self.engine = OmniPalEngine(PROJECT_ROOT)
         self.engine.restore()
         self.notes = []
-        self._orig_notify = _engine_core.notify_user
-        _engine_core.notify_user = lambda t, b="": self.notes.append((t, b))
+        from engine.omnipal import app_rules as _engine_app_rules
+        self._orig_notify = _engine_app_rules.notify_user
+        _engine_app_rules.notify_user = lambda t, b="": self.notes.append((t, b))
         self.engine.save_app_rules({"enabled": True, "rules": [{"class": "code", "mode": "mac"}]})
 
     def tearDown(self):
-        _engine_core.notify_user = self._orig_notify
+        from engine.omnipal import app_rules as _engine_app_rules
+        _engine_app_rules.notify_user = self._orig_notify
         self.engine.restore(auto=None)
         if self._old is None:
             os.environ.pop("OMNIPAL_CONFIG_DIR", None)
@@ -2286,12 +2499,23 @@ class TestUiAutoOverrideText(unittest.TestCase):
         self.assertIn("离开后回到", bar)
         st = (PROJECT_ROOT / "plugins/omni.settings/SettingsPanel.qml").read_text(encoding="utf-8")
         self.assertIn("root.windowModeLabel(", st)
-        self.assertIn("Super+Ctrl+/", st)
+        self.assertIn("fixedKeysText", st)
+        self.assertIn("parseFixedKeys", st)
+        self.assertIn("Takeovers.prettyCombo", st)
+        self.assertIn('"cheatsheet", "--json"', st)
+        self.assertNotIn("Super+Ctrl+/", st)
         self.assertIn("已覆盖 · ", bar)
         self.assertIn("已覆盖 · ", st)
         for qml in (bar, st):
-            self.assertNotIn("Style.font.caption", qml)
-            self.assertNotIn("Style.font.bodySmall", qml)
+            self.assertNotIn("Style.font.xs", qml)
+            self.assertIn("Style.font.", qml)
+
+    def test_set_titlebars_false_guards_unloaded_hyprbars(self):
+        src = (PROJECT_ROOT / "engine/omnipal/window_ops.py").read_text(encoding="utf-8")
+        self.assertIn("if type(hl) == \"table\" and type(hl.plugin) == \"table\" and hl.plugin.hyprbars then", src)
+        idx = src.index("enabled = false")
+        snippet = src[max(0, idx - 160):idx + 40]
+        self.assertIn("hl.plugin.hyprbars", snippet)
 
 class TestSettingsSingleEntry(unittest.TestCase):
     """Design review item 4: settings is the one complete entry point."""
@@ -2299,44 +2523,39 @@ class TestSettingsSingleEntry(unittest.TestCase):
         self.bar = (PROJECT_ROOT / "plugins/omni.mode-indicator/BarWidget.qml").read_text(encoding="utf-8")
         self.st = (PROJECT_ROOT / "plugins/omni.settings/SettingsPanel.qml").read_text(encoding="utf-8")
 
-    def test_settings_window_policy_selector(self):
-        for present in ('"omni-profile", "window-policy", "set", policy]', "policyOptions", "policyGroup",
-                        "policyOverridden", "已覆盖", '"follow-profile"', '"tiled"', '"floating"'):
+    def test_settings_keeps_unique_controls_only(self):
+        for present in ("persistToggleProc", "rulesMasterCol", "addRule"):
             self.assertIn(present, self.st, present)
-        for gone in ('"stats"', "statsProc", "resetStats", "askResetStats", "重置统计数据", "analyticsTab", "RankRow"):
+        for gone in ('"stats"', "statsProc", "resetStats", "askResetStats", "重置统计数据", "analyticsTab", "RankRow",
+                     "policyGroup", "titlebarCard", "modesCard", '["选项", "规则"]'):
             self.assertNotIn(gone, self.st, gone)
-        self.assertIn('["选项", "规则"]', self.st)
 
     def test_bar_menu_has_full_quick_controls(self):
         """User request: functions are back in the bar right-click menu (both places work)."""
         self.assertIn('label: "打开设置"', self.bar)
         for present in ("actionRows", "systemRows", "effPolicyBadge",
-                        "omni-profile restore",
-                        "omni-profile doctor", "omni-profile snap layouts",
-                        "omni.overview", "omni.cheat-sheet", '\\"guide\\":true',
+                        '"omni-profile", "restore"',
+                        "omni-profile doctor", '"omni-profile", "snap", "layouts"',
+                        "omni.overview", "omni.cheat-sheet", '\'{"guide":true}\'',
                         '"速查表"', '"概览"', '"贴靠布局"', '"窗口标题栏"', '"Dock 栏 (底栏)"',
-                        "omni-profile titlebars toggle", "omarchy-dock autohide toggle",
+                        '"titlebars", "toggle"', '"dock", "toggle"',
                         "还原 Omarchy 原生模式", "PanelSectionHeader", "PanelSeparator",
-                        "restoreArmed", "Safety.CONFIRM_MS", "root.undoMode = root.currentMode"):
+                        "restoreArmed", "Safety.CONFIRM_MS", "root.pendingSwitchPrev = root.currentMode"):
             self.assertIn(present, self.bar, present)
         # 分组顺序：模式 → 窗口策略 → 快捷入口 → 系统 → 打开设置
-        order = [self.bar.index(f'text: "{h}"') for h in ("模式", "窗口策略", "快捷入口", "系统")]
+        order = [self.bar.index(f'text: root.t("{h}")') for h in ("模式", "窗口策略", "快捷入口", "系统")]
         self.assertEqual(order, sorted(order))
         self.assertLess(order[-1], self.bar.index("row: root.settingsRow"))
-        self.assertIn("omni-profile window-policy set ", self.bar)
+        self.assertIn('"omni-profile", "window-policy", "set", norm', self.bar)
         for bad in ("快捷键速查表\"", "多任务概览", "布局吸附", "控制中心", "切换下一模式"):
             self.assertNotIn(bad, self.bar, bad)
 
-    def test_restore_merged_into_omarchy_card(self):
-        self.assertIn('if (targetMode === "omarchy") root.askRestore()', self.st)
-        self.assertNotIn("restoreCardBody", self.st)
+    def test_redundant_bar_controls_removed_from_settings(self):
+        for gone in ("restoreCardBody", "askRestore", "omni.cheat-sheet", "omni.snap-feedback"):
+            self.assertNotIn(gone, self.st, gone)
         for bad in ("恢复原生快捷键", "还原原生快捷键", "系统原生还原"):
             self.assertNotIn(bad, self.st)
             self.assertNotIn(bad, self.bar)
-
-    def test_settings_keeps_quick_actions(self):
-        for present in ("omni.cheat-sheet", "omni.snap-feedback", "askRestore"):
-            self.assertIn(present, self.st)
 
 
 class TestModeDiff(unittest.TestCase):
@@ -2522,12 +2741,10 @@ class TestNoDuplicateNativeBinds(unittest.TestCase):
     def test_repeated_cycles_never_duplicate(self):
         e = self.engine
         e.dedupe_binds = lambda: 0  # prove the paths themselves are idempotent, not just self-healed
+        # (a) Cycling windows <-> omarchy triggers 0 reloads and preserves exact native counts
         for i in range(12):
             self.assertTrue(e.switch_mode("windows"))
             self.assert_no_dups(f"switch windows #{i}")
-            self.assertTrue(e.switch_mode("mac"))
-            self.assert_no_dups(f"switch mac #{i}")
-            self.assertTrue(e.switch_mode("windows"))
             self.assertTrue(e.restore())
             self.assert_no_dups(f"restore #{i}")
             self.assert_natives_exact(f"restore #{i}")
@@ -2542,6 +2759,21 @@ class TestNoDuplicateNativeBinds(unittest.TestCase):
             self.assert_natives_exact(f"daemon stop #{i}")
         self.assertEqual(self.fc.counts()[self.sig("SUPER + RETURN")], 1)
         self.assertEqual(self.calls, [])
+
+        # (b) Exiting mac mode (SUPER+1..9 collides with native code:10..18) triggers reload
+        # and leaves all native binds (including code:10..18) at exact count == 1 with 0 duplicates.
+        self.calls.clear()
+        for i in range(3):
+            self.assertTrue(e.switch_mode("mac"))
+            self.assert_no_dups(f"switch mac #{i}")
+            self.assertTrue(e.switch_mode("windows"))
+            self.assert_no_dups(f"mac->windows #{i}")
+            self.assertTrue(e.restore())
+            self.assert_no_dups(f"mac->windows->restore #{i}")
+            self.assert_natives_exact(f"mac->windows->restore #{i}")
+        self.assertEqual(self.calls, ["reload", "reload", "reload"])
+        if hasattr(self, "_assert_keycode_binds_exact"):
+            self._assert_keycode_binds_exact("after mac cycles")
 
     def test_unstash_unbinds_a_still_live_native_first(self):
         e = self.engine
@@ -2717,57 +2949,34 @@ class TestGlobalPolicyOnlyChangesOnExplicitChoice(TestPersistenceManager):
 class TestFloatingKeepsOwnSize(unittest.TestCase):
     def setUp(self):
         self.engine = OmniPalEngine(PROJECT_ROOT)
-        self.evals = []
-        self.engine._eval_lua = lambda code: self.evals.append(code) or True
 
-    def _clients(self, *wins):
-        self.engine.get_windows = lambda: [dict({"mapped": True, "workspace": {"id": 1, "name": "1"},
-                                                 "size": [600, 1300], "monitor": 0}, **w) for w in wins]
+    def test_floating_and_scrolling_delegate_without_custom_cascade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            sock = t / "fake.sock2"
+            sock.touch()
+            evals = []
+            self.engine._eval_lua = lambda code: evals.append(code) or True
+            self.engine._eval_lua_strict = lambda code: evals.append(code) or True
+            self.engine.get_active_workspace_info = lambda: {"id": 1}
+            self.engine._current_workspace_layout = lambda ws_id: "dwindle"
+            self.engine._default_workspace_layout = lambda: "dwindle"
+            self.engine._ensure_hyprbars_if_floating = lambda: None
+            with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(t / "state")}), \
+                 unittest.mock.patch.object(_engine_core, "find_socket2_path", return_value=sock):
+                self.engine._write_state("mac", 0, policy="follow-profile")
+                self.assertTrue(self.engine._apply_window_policy(force=True))
+                self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "floating" })' in c for c in evals))
+                evals.clear()
+                self.assertTrue(self.engine.set_window_policy("scrolling", sync_persistence=False))
+                self.assertTrue(any('o.workspace_mode({ workspace = "1", mode = "scrolling" })' in c for c in evals))
+                self.assertTrue(self.engine.set_window_policy("follow-profile", sync_persistence=False))
+                self.assertTrue(self.engine.restore(sync_persistence=False))
 
-    def test_scrcpy_is_floated_without_resize(self):
-        self._clients({"address": "0xa", "class": "scrcpy", "title": "Pixel"},
-                      {"address": "0xb", "class": "scrcpy", "title": "Pixel 2"})
-        self.engine._float_existing_windows()
-        self.assertEqual(len(self.evals), 2)
-        for code in self.evals:
-            self.assertNotIn("resize", code)
-            self.assertNotIn("move", code)
-            self.assertNotIn("center", code)
-
-    def test_already_floating_windows_untouched(self):
-        self._clients({"address": "0xc", "class": "foot", "title": "t", "floating": True})
-        self.engine._float_existing_windows()
-        self.assertEqual(self.evals, [])
-
-    def test_tiled_regular_window_still_gets_golden_geometry(self):
-        self._clients({"address": "0xd", "class": "foot", "title": "t", "size": [1200, 800]})
-        self.engine._float_existing_windows()
-        self.assertEqual(len(self.evals), 1)
-        self.assertIn("local is_dialog = 0", self.evals[0])
-        self.assertIn("local orig_w, orig_h = 1200, 800", self.evals[0])
-
-    def test_keep_size_never_resizes(self):
-        self.engine._apply_golden_cascade_geometry("0xe", keep_size=True)
-        self.assertNotIn("resize", self.evals[-1])
-        self.assertNotIn("move", self.evals[-1])
-
-    def test_daemon_openwindow_cascades_ordinary_keeps_own_size(self):
+    def test_daemon_has_no_openwindow_cascade(self):
         src = (PROJECT_ROOT / "engine" / "omnipal" / "daemon.py").read_text(encoding="utf-8")
-        block = src[src.index('line.startswith("openwindow>>")'):][:3500]
-        self.assertIn("step=cascade_counter", block)
-        self.assertIn("keeps_own_size(cls_name)", block)
-        self.assertIn("keep_size=True", block)
-        self.assertIn("_remember_floated(addr)", block)
-        # New windows: no orig_size (golden size uncapped)
-        self.assertNotIn("orig_size", block)
-
-    def test_new_window_cascade_has_no_size_cap(self):
-        self.engine._apply_golden_cascade_geometry("0xf", step=2)
-        code = self.evals[-1]
-        self.assertIn("local is_dialog = 0", code)
-        self.assertIn("local orig_w, orig_h = 0, 0", code)
-        self.assertIn("local step = 2", code)
-        self.assertIn("window.resize", code)
+        self.assertNotIn("openwindow>>", src)
+        self.assertNotIn("_apply_golden_cascade_geometry", src)
 
     def test_keeps_own_size(self):
         from engine.engine import OmniPalEngine as E
@@ -2797,57 +3006,40 @@ class TestBarMenuPolicyNotHoverActivated(unittest.TestCase):
 
 
 class TestOmniPalFloatedTracking(unittest.TestCase):
-    """On return to tiled: only windows OmniPal floated are tiled; pre-existing floaters stay."""
+    """Workspace layout tracking via _saved_workspace_layouts, plus pinned/unpin diagnostics."""
 
     def setUp(self):
-        self.engine = e = OmniPalEngine(PROJECT_ROOT)
-        e._clear_floated()
-        self.captured = []
-        e._eval_lua_strict = lambda code: self.captured.append(code) or True
-        e._eval_lua = lambda code: True
+        self.engine = OmniPalEngine(PROJECT_ROOT)
 
-    def tearDown(self):
-        self.engine._clear_floated()
-
-    def test_preexisting_floater_stays_chatgpt_gets_tiled(self):
+    def test_saved_workspace_layouts_persisted_and_restored_in_state_json(self):
+        from engine.omnipal import paths as _paths
         e = self.engine
-        # Simulate: chrome was already floating; foot was tiled then OmniPal cascaded it;
-        # chatgpt opened under floating and was cascaded (tracked).
-        e._save_floated_addrs(["0xfoot", "0xchatgpt"])
-        e.get_windows = lambda: [
-            {"address": "0xchrome", "mapped": True, "class": "google-chrome", "title": "Tab",
-             "workspace": {"id": 1, "name": "1"}, "floating": True, "size": [1300, 900]},
-            {"address": "0xchatgpt", "mapped": True, "class": "chatgpt", "title": "ChatGPT",
-             "workspace": {"id": 1, "name": "1"}, "floating": True, "size": [1300, 900]},
-            {"address": "0xfoot", "mapped": True, "class": "foot", "title": "term",
-             "workspace": {"id": 1, "name": "1"}, "floating": True, "size": [1567, 972]},
-            {"address": "0xscrcpy", "mapped": True, "class": "scrcpy", "title": "Pixel",
-             "workspace": {"id": 1, "name": "1"}, "floating": True, "size": [420, 933]},
-        ]
-        # Even if scrcpy were wrongly tracked, OWN_SIZE keeps it floating
-        e._save_floated_addrs(["0xfoot", "0xchatgpt", "0xscrcpy"])
-        e._unfloat_existing_windows()
-        self.assertEqual(len(self.captured), 1)
-        code = self.captured[0]
-        self.assertIn("0xfoot", code)
-        self.assertIn("0xchatgpt", code)
-        self.assertNotIn("0xchrome", code)
-        self.assertNotIn("0xscrcpy", code)
-        self.assertEqual(e._load_floated_addrs(), set())
+        with tempfile.TemporaryDirectory() as tmp_state:
+            fd, sock_path = tempfile.mkstemp(prefix="omnipal-fake-sock-")
+            os.close(fd)
+            orig_sock = _engine_core.find_socket2_path
+            _engine_core.find_socket2_path = lambda: Path(sock_path)
+            e._eval_lua = lambda code: True
+            e._eval_lua_strict = lambda code: True
+            e._ensure_hyprbars_if_floating = lambda: None
+            e._default_workspace_layout = lambda: "dwindle"
+            e.get_active_workspace_info = lambda: {"id": 2}
+            e._current_workspace_layout = lambda ws_id: "scrolling"
+            try:
+                with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp_state}):
+                    e._write_state("mac", 0, policy="follow-profile")
+                    self.assertTrue(e._apply_window_policy(force=True))
+                    st = json.loads(_paths.STATE_FILE.read_text(encoding="utf-8"))
+                    self.assertEqual(st.get("saved_workspace_layouts"), {"2": "scrolling"})
+                    self.assertFalse((_paths.RUN_DIR / "floated_by_omnipal.json").exists())
 
-    def test_float_existing_tracks_only_tiled_cascaded(self):
-        e = self.engine
-        e.get_windows = lambda: [
-            {"address": "0xtiled", "mapped": True, "class": "foot", "title": "t",
-             "workspace": {"id": 1, "name": "1"}, "floating": False, "size": [1000, 700], "monitor": 0},
-            {"address": "0xpre", "mapped": True, "class": "google-chrome", "title": "Tab",
-             "workspace": {"id": 1, "name": "1"}, "floating": True, "size": [1300, 900], "monitor": 0},
-            {"address": "0xscr", "mapped": True, "class": "scrcpy", "title": "P",
-             "workspace": {"id": 1, "name": "1"}, "floating": False, "size": [420, 933], "monitor": 0},
-        ]
-        e._float_existing_windows()
-        owned = e._load_floated_addrs()
-        self.assertEqual(owned, {"0xtiled"})
+                    e._write_state("windows", 0, policy="follow-profile")
+                    self.assertTrue(e._apply_window_policy(force=True))
+                    st2 = json.loads(_paths.STATE_FILE.read_text(encoding="utf-8"))
+                    self.assertEqual(st2.get("saved_workspace_layouts"), {})
+            finally:
+                _engine_core.find_socket2_path = orig_sock
+                Path(sock_path).unlink(missing_ok=True)
 
     def test_doctor_reports_pinned_windows(self):
         e = self.engine
@@ -2995,15 +3187,15 @@ class TestWorkspaceLayoutRestoreRound(BaseOmniTestCase):
             (layouts / "2.lua").write_text('o.workspace_mode({ workspace = "2", mode = "scrolling" })\n', encoding="utf-8")
             (layouts / "3.lua").write_text('o.workspace_mode({ workspace = "3", mode = "floating" })\n', encoding="utf-8")
             e._saved_workspace_layouts = {"1": "dwindle", "3": "scrolling"}
+            e._default_workspace_layout = lambda: "dwindle"
             captured = []
             e._eval_lua_strict = lambda code: captured.append(code) or True
             with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
-                self.assertFalse(e._disable_float_rules())
+                self.assertFalse(e._restore_saved_workspace_layouts())
             lua = captured[0]
             self.assertIn('workspace = "1", mode = "dwindle"', lua)
             self.assertIn('workspace = "3", mode = "scrolling"', lua)
             self.assertNotIn('workspace = "2"', lua)
-            self.assertIn("set_enabled(false)", lua)
             # ws1 back to the default layout -> its file is removed
             self.assertFalse((layouts / "1.lua").exists())
             # ws3 restored to scrolling -> file records scrolling
@@ -3022,18 +3214,19 @@ class TestWorkspaceLayoutRestoreRound(BaseOmniTestCase):
             f3 = layouts / "3.lua"
             f3.write_text('o.workspace_mode({ workspace = "3", mode = "floating" })\n', encoding="utf-8")
             e._saved_workspace_layouts = {"3": "scrolling"}
+            e._default_workspace_layout = lambda: "dwindle"
             e._eval_lua_strict = lambda code: False
             e._reload_config_only = lambda *a, **k: False
             with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
-                self.assertIsNone(e._disable_float_rules())
+                self.assertIsNone(e._restore_saved_workspace_layouts())
             self.assertIn('mode = "floating"', f3.read_text(encoding="utf-8"))
             self.assertEqual(e._saved_workspace_layouts, {"3": "scrolling"})
 
-    def test_originally_floating_workspace_is_not_recorded(self):
+    def test_restores_original_floating_workspace_after_scrolling_override(self):
         from engine.omnipal.core import _sanitize_saved_workspace_layouts
         self.assertEqual(
             _sanitize_saved_workspace_layouts({"1": "floating", "2": "scrolling", "-3": "dwindle", "4": "bogus"}),
-            {"2": "scrolling"})
+            {"1": "floating", "2": "scrolling"})
 
         e = self.engine
         with tempfile.TemporaryDirectory() as tmp:
@@ -3047,31 +3240,40 @@ class TestWorkspaceLayoutRestoreRound(BaseOmniTestCase):
             _engine_core.find_socket2_path = lambda: Path(sock_path)
             try:
                 e._eval_lua = lambda code: True
-                e._float_existing_windows = lambda: None
-                e._clear_floated = lambda: None
                 e._ensure_hyprbars_if_floating = lambda: None
-                e.get_effective_window_mode = lambda *a, **k: "floating"
+                e._default_workspace_layout = lambda: "dwindle"
+                e.get_effective_window_mode = lambda *a, **k: "scrolling"
                 e._get_applied_window_mode = lambda: "tiled"
                 with unittest.mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
                     e.get_active_workspace_info = lambda: {"id": 4}
                     self.assertTrue(e._apply_window_policy(force=True))
-                    self.assertNotIn("4", e._saved_workspace_layouts)
+                    self.assertEqual(e._saved_workspace_layouts.get("4"), "floating")
+                    self.assertIn('mode = "scrolling"', (layouts / "4.lua").read_text())
                     e.get_active_workspace_info = lambda: {"id": 5}
                     e._set_applied_window_mode("tiled")
                     self.assertTrue(e._apply_window_policy(force=True))
                     self.assertEqual(e._saved_workspace_layouts.get("5"), "scrolling")
+                    e._eval_lua_strict = lambda code: 'workspace = "4", mode = "floating"' in code
+                    self.assertFalse(e._restore_saved_workspace_layouts())
+                    self.assertIn('mode = "floating"', (layouts / "4.lua").read_text())
+                    self.assertEqual(e._saved_workspace_layouts, {})
             finally:
                 _engine_core.find_socket2_path = orig_sock
                 Path(sock_path).unlink(missing_ok=True)
 
     def test_save_layouts_state_creates_missing_state_file(self):
+        from engine.omnipal import paths as _paths
         e = self.engine
         with tempfile.TemporaryDirectory() as tmp:
             state_file = Path(tmp) / "state.json"
             self.assertFalse(state_file.exists())
-            with unittest.mock.patch.object(_engine_core, "STATE_FILE", state_file):
-                e._saved_workspace_layouts = {"1": "scrolling"}
-                e._save_workspace_layouts_state()
+            try:
+                with unittest.mock.patch.dict(os.environ, {"OMNIPAL_RUN_DIR": tmp}):
+                    _paths._resolve_run_dir()
+                    e._saved_workspace_layouts = {"1": "scrolling"}
+                    e._save_workspace_layouts_state()
+            finally:
+                _paths._resolve_run_dir()
             data = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(data["saved_workspace_layouts"], {"1": "scrolling"})
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
@@ -3133,17 +3335,33 @@ class TestWorkspaceLayoutRestoreRound(BaseOmniTestCase):
         root = Path(__file__).resolve().parent.parent
         actions = json.loads((root / "schema" / "actions.json").read_text(encoding="utf-8"))["actions"]
         dock = next(a for a in actions if a["id"] == "toggle_dock")
-        self.assertEqual(dock["default_arg"], "omarchy dock autohide toggle")
+        self.assertEqual(dock["default_arg"], "omni-profile dock toggle")
         windows = json.loads((root / "profiles" / "windows.json").read_text(encoding="utf-8"))
         self.assertFalse(any(b.get("action") == "lock_screen" for b in windows["bindings"]))
         changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertNotIn("Super+Alt+Space / Omarchy 菜单", changelog)
         self.assertIn("Super+Space / Omarchy 菜单", changelog)
-        core_src = (root / "engine" / "omnipal" / "core.py").read_text(encoding="utf-8")
-        self.assertIn("install = self.check_installation(fix=fix)", core_src)
-        self.assertNotIn("except TypeError:\n            install = self.check_installation()", core_src)
         cli_src = (root / "bin" / "omni-profile").read_text(encoding="utf-8")
         self.assertNotIn("Super+Alt+Space", cli_src)
+
+        # Verify eng.doctor(fix=True) forwards fix=True to diagnostics.check_installation
+        with tempfile.TemporaryDirectory() as tmp_home:
+            h = Path(tmp_home)
+            (h / ".local" / "bin").mkdir(parents=True)
+            (h / ".local" / "bin" / "omni-profile").symlink_to(root / "bin" / "omni-profile")
+            p_dir = h / ".config" / "omarchy" / "plugins"
+            p_dir.mkdir(parents=True)
+            for src in sorted((root / "plugins").glob("omni.*")):
+                (p_dir / src.name).symlink_to(src)
+            dep = p_dir / "omni.mac-dock"
+            dep.mkdir()
+            legacy_shared = p_dir / "shared"
+            legacy_shared.symlink_to(root / "plugins" / "shared")
+            with unittest.mock.patch("pathlib.Path.home", return_value=h):
+                rep = self.engine.doctor(fix=True)
+            self.assertFalse(dep.exists(), "doctor(fix=True) must remove deprecated omni.mac-dock")
+            self.assertFalse(legacy_shared.is_symlink(), "doctor(fix=True) must remove legacy shared symlink")
+            self.assertEqual(rep["install"]["problems"], [])
 
     def test_mode_indicator_fallback_matches_profiles(self):
         """Model.js fallbackProfiles is a copy of profiles/*.json shown when
@@ -3196,3 +3414,1135 @@ class TestWorkspaceLayoutRestoreRound(BaseOmniTestCase):
             self.assertIn(app, OWN_SIZE_CLASSES)
         self.assertTrue(is_dialog_window("signed", "Document Signature"))
         self.assertTrue(is_dialog_window("monologue", "Audio Recorder"))
+
+
+class TestV190BehavioralRegressions(unittest.TestCase):
+    """Behavioral regression tests for Wave 1 P0/P1 fixes (no source-regex stubs)."""
+
+    def tearDown(self):
+        _ensure_global_test_env()
+        super().tearDown()
+
+    def _isolated_env(self, tmp_path: Path, extra: dict = None) -> dict:
+        cfg = tmp_path / "cfg"
+        run = tmp_path / "rt"
+        state = tmp_path / "state"
+        for d in (cfg, run, state):
+            d.mkdir(parents=True, exist_ok=True)
+        env = {
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": str(cfg),
+            "XDG_RUNTIME_DIR": str(run),
+            "XDG_STATE_HOME": str(state),
+            "OMNIPAL_CONFIG_DIR": str(cfg / "omnipal"),
+            "OMNIPAL_RUN_DIR": str(run / "omnipal"),
+            "OMNIPAL_USER_PROFILES_DIR": str(cfg / "omnipal" / "profiles"),
+            "OMNIPAL_DRY_RUN": "1",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_1_app_switch_lua_dispatchers_valid(self):
+        """app_switch_next / app_switch_prev produce valid Hyprland Lua without nonexistent CLI calls."""
+        from engine.omnipal.profiles import LUA_DISPATCHERS
+        e = OmniPalEngine(PROJECT_ROOT)
+        for act in ("app_switch_next", "app_switch_prev"):
+            lua = LUA_DISPATCHERS[act]
+            self.assertNotIn("omni-profile", lua)
+            self.assertNotIn("app-switch", lua)
+            self.assertIn("hl.dsp.window.", lua)
+            if shutil.which("luac"):
+                res = subprocess.run(
+                    ["luac", "-p", "-"],
+                    input=f"local f = {lua}\n",
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{act} invalid Lua: {res.stderr}")
+
+        mac_bindings = [
+            b for b in e.profiles["mac"]["bindings"]
+            if b.get("action") in ("app_switch_next", "app_switch_prev")
+        ]
+        self.assertEqual(len(mac_bindings), 2)
+        ops, recs = e._build_bind_ops(mac_bindings)
+        bind_ops = [op for op in ops if op.startswith("o.bind(")]
+        self.assertEqual(len(bind_ops), 2)
+        for op in bind_ops:
+            self.assertIn("hl.dsp.window.cycle_next", op)
+            self.assertNotIn("app-switch", op)
+        self.assertEqual({r["action"] for r in recs}, {"app_switch_next", "app_switch_prev"})
+
+    def test_2_query_binds_none_triggers_reload_fallback_and_keeps_overlay_on_failure(self):
+        """When query_binds() returns None, displaced binds mark native_restorable=False,
+        restore() falls back to _reload_hyprland(), and failed restore retains OVERLAY_FILE."""
+        from engine.omnipal import hypr_ipc, paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._apply_window_policy = lambda *a, **k: True
+                e._reload_hyprland = lambda: False
+                with unittest.mock.patch.object(hypr_ipc, "compositor_mutation_disabled", return_value=False), \
+                     unittest.mock.patch.object(hypr_ipc, "query_binds", return_value=None):
+                    self.assertTrue(e.switch_mode("windows", sync_persistence=False))
+                    self.assertTrue(_paths.OVERLAY_FILE.exists())
+                    records = json.loads(_paths.OVERLAY_FILE.read_text(encoding="utf-8"))
+                    self.assertTrue(records)
+                    self.assertTrue(all(r.get("native_unbound") is True for r in records))
+                    self.assertTrue(all(r.get("native_restorable") is False for r in records))
+
+                    reload_calls = []
+                    e._reload_hyprland = lambda: reload_calls.append(1) or False
+                    self.assertFalse(e.restore(sync_persistence=False))
+                    self.assertEqual(reload_calls, [1])
+                    self.assertTrue(_paths.OVERLAY_FILE.exists(), "OVERLAY_FILE must stay intact on failed reload")
+
+                    e._reload_hyprland = lambda: reload_calls.append(2) or True
+                    self.assertTrue(e.restore(sync_persistence=False))
+                    self.assertEqual(reload_calls, [1, 2])
+                    self.assertFalse(_paths.OVERLAY_FILE.exists())
+
+    def test_3_teardown_unbinds_fixed_force_restores_layouts_and_preserves_persistence(self):
+        """teardown(), CLI `restore --teardown`, and daemon SIGTERM unbind fixed_bindings,
+        force-restore floating/scrolling layouts, and never overwrite persistence.json."""
+        from engine.omnipal import paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                e._apply_window_policy = lambda *a, **k: True
+                e.set_persistence(True, profile="mac", window_policy="floating", titlebars=True)
+                persist_before = _paths.persistence_file_path().read_bytes()
+
+                layouts = t / "state" / "omarchy" / "workspace-layouts"
+                layouts.mkdir(parents=True)
+                (layouts / "1.lua").write_text('o.workspace_mode({ workspace = "1", mode = "floating" })\n', encoding="utf-8")
+                (layouts / "3.lua").write_text('o.workspace_mode({ workspace = "3", mode = "scrolling" })\n', encoding="utf-8")
+                e._saved_workspace_layouts = {"1": "dwindle", "3": "scrolling"}
+                e._set_applied_window_mode("floating")
+                e.window_policy = "floating"
+                e._write_state("mac", 37, policy="floating")
+                e._write_active_overlay([{"action": "close_window", "combo": "SUPER + Q", "name": "Close"}])
+                e._default_workspace_layout = lambda: "dwindle"
+
+                evals, stricts = [], []
+                e._eval_lua = lambda code: evals.append(code) or True
+                e._eval_lua_strict = lambda code: stricts.append(code) or True
+
+                self.assertTrue(e.teardown())
+                joined_eval = "\n".join(evals)
+                for fixed_combo in e.fixed_combos():
+                    self.assertIn(f'hl.unbind("{fixed_combo}")', joined_eval)
+                    self.assertNotIn(f'o.bind("{fixed_combo}"', joined_eval)
+                self.assertTrue(any('workspace = "1", mode = "dwindle"' in c and 'workspace = "3", mode = "scrolling"' in c for c in stricts))
+                self.assertFalse((layouts / "1.lua").exists())
+                self.assertIn('mode = "scrolling"', (layouts / "3.lua").read_text(encoding="utf-8"))
+                self.assertEqual(e._get_applied_window_mode(), "tiled")
+                self.assertFalse(_paths.OVERLAY_FILE.exists())
+                self.assertEqual(_paths.persistence_file_path().read_bytes(), persist_before)
+
+                # CLI `omni-profile restore --teardown`
+                _paths.OVERLAY_FILE.write_text(json.dumps([{"combo": "ALT + F4", "name": "x"}]), encoding="utf-8")
+                cli_env = dict(os.environ, **env, PATH=f"{PROJECT_ROOT / 'tests' / 'fakebin'}:{os.environ.get('PATH', '')}")
+                res = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "bin" / "omni-profile"), "restore", "--teardown"],
+                    env=cli_env, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(_paths.OVERLAY_FILE.exists())
+                self.assertEqual(_paths.persistence_file_path().read_bytes(), persist_before)
+
+                # Daemon SIGTERM runs teardown() and preserves persistence.json
+                import signal as _sig, time as _time
+                (t / "rt" / "hypr" / "sigtest").mkdir(parents=True)
+                (t / "rt" / "hypr" / "sigtest" / ".socket.sock").touch()
+                (t / "rt" / "hypr" / "sigtest" / ".socket2.sock").touch()
+                d_env = dict(cli_env, HYPRLAND_INSTANCE_SIGNATURE="sigtest")
+                proc = subprocess.Popen(
+                    [sys.executable, str(PROJECT_ROOT / "bin" / "omni-profile"), "daemon"],
+                    env=d_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                try:
+                    deadline = _time.monotonic() + 10.0
+                    while _time.monotonic() < deadline:
+                        if _paths.PID_FILE.exists() and _paths.STATE_FILE.exists():
+                            st = json.loads(_paths.STATE_FILE.read_text(encoding="utf-8"))
+                            if st.get("mode") == "mac":
+                                break
+                        _time.sleep(0.05)
+                    persist_before_sigterm = _paths.persistence_file_path().read_bytes()
+                    proc.send_signal(_sig.SIGTERM)
+                    out, err = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 0, f"daemon failed: {out}\n{err}")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertFalse(_paths.PID_FILE.exists())
+                self.assertFalse(_paths.OVERLAY_FILE.exists())
+                self.assertEqual(_paths.persistence_file_path().read_bytes(), persist_before_sigterm)
+                p_after = json.loads(_paths.persistence_file_path().read_text(encoding="utf-8"))
+                self.assertTrue(p_after["enabled"])
+                self.assertEqual(p_after["profile"], "mac")
+                self.assertEqual(p_after["window_policy"], "floating")
+                self.assertTrue(p_after["titlebars"])
+
+    def test_4_corrupt_persistence_warns_disabled_and_rules_benchmark_preserve_it(self):
+        """Corrupted persistence.json warns and returns enabled=False; apply_app_rule and benchmark never mutate it."""
+        from engine.omnipal import paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                e._apply_window_policy = lambda *a, **k: True
+                ppath = _paths.persistence_file_path()
+                ppath.parent.mkdir(parents=True, exist_ok=True)
+
+                for bad_text in ("{not valid json", "[1, 2, 3]"):
+                    ppath.write_text(bad_text, encoding="utf-8")
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        st = e.get_persistence_status()
+                    self.assertFalse(st["enabled"], bad_text)
+                    self.assertIsNone(st["profile"])
+                    self.assertIn("Warning:", err.getvalue())
+                    self.assertEqual(ppath.read_text(encoding="utf-8"), bad_text)
+
+                self.assertTrue(e.set_persistence(True, profile="windows", window_policy="follow-profile"))
+                before_bytes = ppath.read_bytes()
+
+                e.save_app_rules({"enabled": True, "rules": [{"class": "code", "match": "exact", "mode": "mac"}]})
+                self.assertEqual(e.apply_app_rule("code"), "mac")
+                self.assertEqual(e.get_state()["mode"], "mac")
+                self.assertEqual(ppath.read_bytes(), before_bytes)
+
+                e.benchmark()
+                self.assertEqual(ppath.read_bytes(), before_bytes)
+
+    def test_5_dynamic_run_dir_redirection_has_no_stale_paths(self):
+        """Changing OMNIPAL_RUN_DIR updates paths.STATE_FILE and paths.OVERLAY_FILE dynamically."""
+        from engine.omnipal import paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            run_a, run_b = t / "run_a", t / "run_b"
+            cfg = t / "cfg" / "omnipal"
+            base = {"OMNIPAL_CONFIG_DIR": str(cfg), "OMNIPAL_DRY_RUN": "1"}
+            with unittest.mock.patch.dict(os.environ, {**base, "OMNIPAL_RUN_DIR": str(run_a)}):
+                ea = OmniPalEngine(PROJECT_ROOT)
+                ea._eval_lua = lambda code: True
+                ea._apply_window_policy = lambda *a, **k: True
+                self.assertTrue(ea.switch_mode("windows", sync_persistence=False))
+                self.assertEqual(_paths.STATE_FILE, run_a / "state.json")
+                self.assertEqual(_paths.OVERLAY_FILE, run_a / "active_overlay.json")
+                self.assertTrue((run_a / "state.json").exists())
+                self.assertTrue((run_a / "active_overlay.json").exists())
+
+            snap_a_state = (run_a / "state.json").read_bytes()
+            snap_a_overlay = (run_a / "active_overlay.json").read_bytes()
+
+            with unittest.mock.patch.dict(os.environ, {**base, "OMNIPAL_RUN_DIR": str(run_b)}):
+                eb = OmniPalEngine(PROJECT_ROOT)
+                eb._eval_lua = lambda code: True
+                eb._apply_window_policy = lambda *a, **k: True
+                self.assertTrue(eb.switch_mode("mac", sync_persistence=False))
+                self.assertEqual(_paths.STATE_FILE, run_b / "state.json")
+                self.assertEqual(_paths.OVERLAY_FILE, run_b / "active_overlay.json")
+                self.assertEqual(engine_module.STATE_FILE, run_b / "state.json")
+                self.assertEqual(engine_module.OVERLAY_FILE, run_b / "active_overlay.json")
+                self.assertTrue((run_b / "state.json").exists())
+                self.assertTrue((run_b / "active_overlay.json").exists())
+
+            self.assertEqual((run_a / "state.json").read_bytes(), snap_a_state)
+            self.assertEqual((run_a / "active_overlay.json").read_bytes(), snap_a_overlay)
+
+    def test_6_combo_key_aliases_block_bypass_and_cli_help_creates_zero_files(self):
+        """Modifier aliases cannot bypass protected/fixed checks, and `--help` creates no files."""
+        from engine.omnipal.profiles import (
+            combo_key, filter_profile_bindings, find_protected_violations,
+            validate_fixed_bindings, validate_protected_bindings,
+        )
+        self.assertEqual(combo_key("WIN", "space"), combo_key("SUPER", "space"))
+        self.assertEqual(combo_key("LOGO", "space"), combo_key("SUPER", "space"))
+        self.assertEqual(combo_key("MOD4", "space"), combo_key("SUPER", "space"))
+        self.assertEqual(combo_key("MOD4 CONTROL", "/"), combo_key("SUPER CTRL", "slash"))
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            evil_prot = {"id": "evilp", "bindings": [{"action": "lock_screen", "mod": "WIN", "key": "space"}]}
+            evil_fixed = {"id": "evilf", "bindings": [
+                {"action": "lock_screen", "mod": "LOGO ALT", "key": "I"},
+                {"action": "lock_screen", "mod": "MOD4 CONTROL", "key": "slash"},
+            ]}
+            self.assertTrue(find_protected_violations(PROJECT_ROOT, {"evilp": evil_prot}))
+
+            p_file = t / "evilp.json"
+            p_file.write_text(json.dumps(evil_prot), encoding="utf-8")
+            f_file = t / "evilf.json"
+            f_file.write_text(json.dumps(evil_fixed), encoding="utf-8")
+            actions = {a["id"]: a for a in json.loads((PROJECT_ROOT / "schema" / "actions.json").read_text(encoding="utf-8"))["actions"]}
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertFalse(validate_protected_bindings(PROJECT_ROOT, [p_file]))
+                self.assertFalse(validate_fixed_bindings(PROJECT_ROOT, actions, [f_file]))
+
+            fixed = json.loads((PROJECT_ROOT / "schema" / "fixed_bindings.json").read_text(encoding="utf-8"))["bindings"]
+            with contextlib.redirect_stderr(io.StringIO()):
+                kept = filter_profile_bindings(PROJECT_ROOT, "evil", evil_prot["bindings"] + evil_fixed["bindings"], fixed)
+            self.assertEqual(kept, [])
+
+            # CLI `--help`, `--version`, `status`, `list` create zero files in empty OMNIPAL_RUN_DIR/CONFIG_DIR
+            empty_cfg = t / "empty_cfg" / "omnipal"
+            empty_run = t / "empty_run" / "omnipal"
+            cli_env = {
+                "PATH": f"{PROJECT_ROOT / 'tests' / 'fakebin'}:{os.environ.get('PATH', '')}",
+                "HOME": str(t),
+                "XDG_CONFIG_HOME": str(t / "empty_cfg"),
+                "XDG_RUNTIME_DIR": str(t / "empty_run"),
+                "OMNIPAL_CONFIG_DIR": str(empty_cfg),
+                "OMNIPAL_RUN_DIR": str(empty_run),
+                "OMNIPAL_DRY_RUN": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            for argv in (["--help"], ["-V"]):
+                r = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "bin" / "omni-profile"), *argv],
+                    env=cli_env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertFalse(empty_cfg.exists(), argv)
+                self.assertFalse(empty_run.exists(), argv)
+
+    def test_7_toggle_desktop_works_on_tiled_and_floating_workspaces(self):
+        """toggle_desktop moves tiled workspace windows to special:omnipal_desktop_<ws> and back,
+        and invokes omarchy-hyprland-window-minimize on floating workspaces."""
+        from engine.omnipal import hypr_ipc, paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e.get_active_workspace_info = lambda: {"id": 1}
+
+                # (a) Tiled workspace: moves normal mapped windows to special:omnipal_desktop_1 and back
+                windows = [
+                    {"address": "0x111", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": 1}},
+                    {"address": "0x222", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": 1}},
+                    {"address": "0x333", "mapped": True, "hidden": False, "pinned": True, "workspace": {"id": 1}},
+                    {"address": "0x444", "mapped": True, "hidden": True, "pinned": False, "workspace": {"id": 1}},
+                ]
+                evals = []
+                e.get_windows = lambda: list(windows)
+                e.get_workspace_layout = lambda ws_id=None: "dwindle"
+                e._eval_lua = lambda code: evals.append(code) or True
+
+                self.assertTrue(e.toggle_desktop())
+                state_f = _paths.RUN_DIR / "desktop_minimized_1.json"
+                self.assertTrue(state_f.exists())
+                self.assertEqual(json.loads(state_f.read_text(encoding="utf-8")), ["0x111", "0x222"])
+                self.assertIn("special:omnipal_desktop_1", evals[-1])
+                self.assertIn("address:0x111", evals[-1])
+                self.assertIn("address:0x222", evals[-1])
+                self.assertNotIn("0x333", evals[-1])
+                self.assertNotIn("0x444", evals[-1])
+
+                # Second toggle with no visible windows on workspace 1 restores them
+                windows = []
+                evals.clear()
+                self.assertTrue(e.toggle_desktop())
+                self.assertFalse(state_f.exists())
+                self.assertIn('workspace = "1"', evals[-1])
+                self.assertIn("address:0x111", evals[-1])
+                self.assertIn("address:0x222", evals[-1])
+
+                # (b) Floating workspace with omarchy-hyprland-window-minimize present
+                fake_bin = t / "bin"
+                fake_bin.mkdir()
+                min_bin = fake_bin / "omarchy-hyprland-window-minimize"
+                min_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                min_bin.chmod(0o755)
+                windows = [{"address": "0xaaa", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": 1}}]
+                e.get_windows = lambda: list(windows)
+                e.get_workspace_layout = lambda ws_id=None: "floating"
+                called = []
+                with unittest.mock.patch.dict(os.environ, {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "OMNIPAL_DRY_RUN": "0"}):
+                    with unittest.mock.patch("engine.omnipal.window_ops.dock_visibility", return_value="first-app"), \
+                         unittest.mock.patch("engine.omnipal.window_ops.subprocess.run", side_effect=lambda cmd, **kw: called.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0)):
+                        self.assertTrue(e.toggle_desktop())
+                    with unittest.mock.patch("engine.omnipal.window_ops.dock_visibility", return_value="off"):
+                        self.assertTrue(e.toggle_desktop())
+                        self.assertIn("special:omnipal_desktop_1", evals[-1])
+                        self.assertIn("address:0xaaa", evals[-1])
+                self.assertEqual(called, [["omarchy-hyprland-window-minimize", "0xaaa"]])
+
+    def test_8_omarchy_version_dev_and_padding(self):
+        """omarchy_version.py handles 4.5 == (4,5,0), dev / omarchy-version / omarchy-dev, and ignores 4.0.0.alpha."""
+        from engine import omarchy_version as ov
+        self.assertEqual(ov._vpad(ov._vtuple("4.5"), ov._vtuple("4.5.0")), ((4, 5, 0), (4, 5, 0)))
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            fake_bin = t / "bin"
+            fake_bin.mkdir()
+            clean_env = {"PATH": str(fake_bin), "OMARCHY_PATH": str(t / "omarchy")}
+
+            # 1. 4.5 vs minOmarchy 4.5.0 -> ok
+            with unittest.mock.patch.dict(os.environ, {**clean_env, "OMNIPAL_OMARCHY_VERSION": "4.5"}):
+                r = ov.check_omarchy_version(PROJECT_ROOT)
+                self.assertEqual(r["status"], "ok")
+                self.assertEqual(r["detected"], "4.5")
+
+            # 2. OMNIPAL_OMARCHY_VERSION=dev -> ok
+            for dev_val in ("dev", "dev (abc123)"):
+                with unittest.mock.patch.dict(os.environ, {**clean_env, "OMNIPAL_OMARCHY_VERSION": dev_val}):
+                    r = ov.check_omarchy_version(PROJECT_ROOT)
+                    self.assertEqual(r["status"], "ok")
+                    self.assertEqual(r["detected"], "dev")
+
+            # 3. `omarchy-version` CLI returning dev
+            ov_cli = fake_bin / "omarchy-version"
+            ov_cli.write_text("#!/bin/sh\necho 'dev (main)'\n", encoding="utf-8")
+            ov_cli.chmod(0o755)
+            with unittest.mock.patch.dict(os.environ, clean_env):
+                os.environ.pop("OMNIPAL_OMARCHY_VERSION", None)
+                r = ov.check_omarchy_version(PROJECT_ROOT)
+                self.assertEqual(r["status"], "ok")
+                self.assertEqual(r["detected"], "dev")
+            ov_cli.unlink()
+
+            # 4. `pacman -Q omarchy-dev`
+            pac_cli = fake_bin / "pacman"
+            pac_cli.write_text("#!/bin/sh\nif [ \"$2\" = \"omarchy-dev\" ]; then echo 'omarchy-dev 4.5.0.r7.gabc-1'; exit 0; fi\nexit 1\n", encoding="utf-8")
+            pac_cli.chmod(0o755)
+            with unittest.mock.patch.dict(os.environ, clean_env):
+                os.environ.pop("OMNIPAL_OMARCHY_VERSION", None)
+                r = ov.check_omarchy_version(PROJECT_ROOT)
+                self.assertEqual(r["status"], "ok")
+            pac_cli.unlink()
+
+            # 5. $OMARCHY_PATH/version with 4.0.0.alpha placeholder is ignored -> unknown
+            (t / "omarchy").mkdir()
+            (t / "omarchy" / "version").write_text("4.0.0.alpha\n", encoding="utf-8")
+            with unittest.mock.patch.dict(os.environ, clean_env):
+                os.environ.pop("OMNIPAL_OMARCHY_VERSION", None)
+                r = ov.check_omarchy_version(PROJECT_ROOT)
+                self.assertEqual(r["status"], "unknown")
+
+
+class TestFloatingSizePresets(BaseOmniTestCase):
+    """Tests for floating window size presets (native, golden, silver, area-golden)."""
+
+    def setUp(self):
+        super().setUp()
+        self.engine = OmniPalEngine(PROJECT_ROOT)
+
+    def test_set_floating_size_persists_and_applies_lua(self):
+        e = self.engine
+        self.assertEqual(e.get_floating_size(), "native")
+        self.assertFalse(e.set_floating_size("bogus"))
+
+        fd, sock_path = tempfile.mkstemp(prefix="omnipal-fake-sock-")
+        os.close(fd)
+        orig_sock = _engine_core.find_socket2_path
+        _engine_core.find_socket2_path = lambda: Path(sock_path)
+        try:
+            lua_calls = []
+            e._eval_lua = lambda code: lua_calls.append(code) or True
+            e.get_active_workspace_info = lambda: {"id": 2}
+            e.get_effective_window_mode = lambda *a, **k: "floating"
+
+            self.assertTrue(e.set_floating_size("golden", source="test"))
+            self.assertEqual(e.get_floating_size(), "golden")
+            self.assertEqual(e.get_state().get("floating_size"), "golden")
+            self.assertEqual(e.get_persisted_floating_size(), "golden")
+            self.assertTrue(any("w = 0.618, h = 0.7" in c for c in lua_calls))
+
+            from engine.omnipal.window_ops import FLOATING_CASCADE_CYCLE, FLOATING_CASCADE_STEP_PX
+            self.assertEqual(FLOATING_CASCADE_STEP_PX, 48)
+            self.assertEqual(FLOATING_CASCADE_CYCLE, 5)
+            cascade_lua = e._build_floating_size_lua("golden", ws_id="1", resize_existing=True)
+            self.assertIn("(step % 5) * 48 - 96", cascade_lua)
+            self.assertNotIn("* 24 - 48", cascade_lua)
+            self.assertIn("max_x", cascade_lua)
+            self.assertIn("max_y", cascade_lua)
+            self.assertIn("R.omnipal_float_place = place_preset", cascade_lua)
+            self.assertIn("local fn = R.omnipal_float_place;", cascade_lua)
+
+            self.assertTrue(e.set_floating_size("silver", source="test"))
+            self.assertEqual(e.get_floating_size(), "silver")
+            self.assertTrue(any("w = 0.7, h = 0.78" in c for c in lua_calls))
+
+            self.assertTrue(e.set_floating_size("area-golden", source="test"))
+            self.assertEqual(e.get_floating_size(), "area-golden")
+            self.assertTrue(any("w = 0.75, h = 0.82" in c for c in lua_calls))
+
+            # Rollback if compositor rejects Lua update
+            e._eval_lua = lambda code: False
+            self.assertFalse(e.set_floating_size("native", source="test"))
+            self.assertEqual(e.get_floating_size(), "area-golden")
+
+            e._eval_lua = lambda code: lua_calls.append(code) or True
+            self.assertTrue(e.set_floating_size("native", source="test"))
+            self.assertIn("R.omnipal_float_size = nil", lua_calls[-1])
+        finally:
+            _engine_core.find_socket2_path = orig_sock
+            Path(sock_path).unlink(missing_ok=True)
+
+    def test_cli_floating_size_and_bar_widget_wiring(self):
+        bin_path = str(PROJECT_ROOT / "bin" / "omni-profile")
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(
+                os.environ,
+                PYTHONDONTWRITEBYTECODE="1",
+                OMNIPAL_RUN_DIR=str(Path(td) / "rt"),
+                OMNIPAL_CONFIG_DIR=str(Path(td) / "cfg"),
+            )
+            p_ro = subprocess.run([bin_path, "floating-size", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(p_ro.returncode, 0, p_ro.stderr)
+            data_ro = json.loads(p_ro.stdout)
+            self.assertEqual(data_ro["floating_size"], "native")
+            self.assertEqual(data_ro["presets"], ["native", "golden", "silver", "area-golden"])
+
+            p_set = subprocess.run([bin_path, "floating-size", "set", "silver", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(p_set.returncode, 0, p_set.stderr)
+            self.assertEqual(json.loads(p_set.stdout)["floating_size"], "silver")
+
+        bar = (PROJECT_ROOT / "plugins" / "omni.mode-indicator" / "BarWidget.qml").read_text(encoding="utf-8")
+        model = (PROJECT_ROOT / "plugins" / "omni.mode-indicator" / "Model.js").read_text(encoding="utf-8")
+        for token in ("floatingSizeOptions", "floatSizeBase", "setFloatingSize", '"floating-size", "set", norm'):
+            self.assertIn(token, bar)
+        for preset in ('"native"', '"golden"', '"silver"', '"area-golden"'):
+            self.assertIn(preset, model)
+
+
+class TestMigrationPolish(TestV190BehavioralRegressions):
+    def test_conditional_forward_lua_and_validation(self):
+        from engine.omnipal.profiles import forward_lua, load_terminal_patterns, validate_profile_file
+        pats = load_terminal_patterns()
+        lua = forward_lua(
+            ["CTRL"],
+            "L",
+            pats,
+            when_apps=["browser"],
+            fallback_lua='hl.dispatch(hl.dsp.exec_cmd("omarchy-hyprland-workspace-layout-toggle"))',
+        )
+        self.assertIn("chromium-based-browser", lua)
+        self.assertIn("firefox-based-browser", lua)
+        self.assertIn("omarchy-hyprland-workspace-layout-toggle", lua)
+        self.assertIn("if not matched then", lua)
+
+        lua_ed = forward_lua(["CTRL"], "P", pats, when_apps=["editor"])
+        self.assertIn("jetbrains-", lua_ed)
+        self.assertIn("cursor", lua_ed)
+
+        actions = {
+            a["id"]: a
+            for a in json.loads((PROJECT_ROOT / "schema" / "actions.json").read_text(encoding="utf-8"))["actions"]
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bad1 = Path(td) / "bad_when.json"
+            bad1.write_text(json.dumps({
+                "id": "badwhen",
+                "bindings": [{"action": "forward_shortcut", "mod": "SUPER", "key": "L", "forward": "CTRL L", "when_apps": []}],
+            }), encoding="utf-8")
+            self.assertFalse(validate_profile_file(bad1, actions))
+
+            bad2 = Path(td) / "bad_fb.json"
+            bad2.write_text(json.dumps({
+                "id": "badfb",
+                "bindings": [{"action": "forward_shortcut", "mod": "SUPER", "key": "L", "forward": "CTRL L", "when_apps": ["browser"], "fallback_action": "omarchy_workspace_layout"}],
+            }), encoding="utf-8")
+            self.assertFalse(validate_profile_file(bad2, actions))
+
+            good = Path(td) / "good_cond.json"
+            good.write_text(json.dumps({
+                "id": "goodcond",
+                "bindings": [{"action": "forward_shortcut", "mod": "SUPER", "key": "L", "forward": "CTRL L", "when_apps": ["browser"], "fallback_action": "cycle_workspace_layout"}],
+            }), encoding="utf-8")
+            self.assertTrue(validate_profile_file(good, actions))
+
+    def test_mac_conditional_forwarding_and_lua_dispatchers(self):
+        from engine.omnipal.profiles import LUA_DISPATCHERS
+        self.assertIn("o.workspaces.move_window_to_monitor", LUA_DISPATCHERS["move_window_monitor_left"])
+        self.assertIn("o.workspaces.move_window_to_monitor", LUA_DISPATCHERS["move_window_monitor_right"])
+        self.assertIn("bring_to_top", LUA_DISPATCHERS["app_switch_next"])
+        self.assertIn("alter_zorder", LUA_DISPATCHERS["app_switch_prev"])
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                e = OmniPalEngine(PROJECT_ROOT)
+                mac_bindings = e.profiles["mac"]["bindings"]
+                ops, records = e._build_bind_ops(mac_bindings)
+                lua = "\n".join(ops)
+                self.assertIn("omarchy-hyprland-workspace-layout-toggle", lua)
+                self.assertIn("chromium-based-browser", lua)
+                self.assertIn('local k = "Left"', lua)
+                self.assertIn('local k = "Right"', lua)
+                self.assertEqual(len(records), len(mac_bindings))
+
+    def test_toggle_desktop_respects_minimized_dock_and_moved_windows(self):
+        from engine.omnipal import paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e.get_active_workspace_info = lambda: {"id": 1}
+
+                # Dock-minimized window on special:minimized is ignored during minimize on ws 1
+                windows_initial = [
+                    {"address": "0x111", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": 1, "name": "1"}},
+                    {"address": "0x999", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": -98, "name": "special:minimized"}, "tags": ["omarchy-minimized-from-1"]},
+                ]
+                evals = []
+                e.get_windows = lambda: list(windows_initial)
+                e.get_workspace_layout = lambda ws_id=None: "dwindle"
+                e._eval_lua = lambda code: evals.append(code) or True
+
+                self.assertTrue(e.toggle_desktop())
+                self.assertIn("0x111", evals[-1])
+                self.assertNotIn("0x999", evals[-1])
+
+                # Simulate 0x222 in state file moved to ws 2 by user, and 0x333 minimized to Dock
+                state_f = _paths.RUN_DIR / "desktop_minimized_1.json"
+                state_f.write_text(json.dumps(["0x111", "0x222", "0x333"]), encoding="utf-8")
+                windows_after = [
+                    {"address": "0x111", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": -99, "name": "special:omnipal_desktop_1"}},
+                    {"address": "0x222", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": 2, "name": "2"}},
+                    {"address": "0x333", "mapped": True, "hidden": False, "pinned": False, "workspace": {"id": -98, "name": "special:minimized"}, "tags": ["omarchy-minimized-from-1*"]},
+                ]
+                e.get_windows = lambda: list(windows_after)
+                evals.clear()
+                self.assertTrue(e.toggle_desktop())
+                self.assertIn("address:0x111", evals[-1])
+                self.assertIn("address:0x333", evals[-1])
+                self.assertIn("-omarchy-minimized-from-1", evals[-1])
+                self.assertNotIn("address:0x222", evals[-1])
+
+    def test_doctor_verifies_overlay_by_combo_and_description(self):
+        from engine.omnipal import hypr_ipc, paths as _paths
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e.check_installation = lambda fix=False: {"problems": []}
+                e._write_active_overlay([
+                    {"action": "minimize_window", "combo": "SUPER + M", "name": "最小化窗口到 Dock"},
+                    {"action": "minimize_window", "combo": "SUPER + H", "name": "最小化窗口到 Dock"},
+                ])
+                live_binds = [
+                    {
+                        "modmask": 64,
+                        "key": "M",
+                        "keycode": 0,
+                        "description": "最小化窗口到 Dock",
+                        "dispatcher": "exec",
+                        "arg": "omarchy-hyprland-window-minimize",
+                    }
+                ]
+                with unittest.mock.patch.object(hypr_ipc, "query_binds", return_value=live_binds):
+                    rep = e.doctor()
+                self.assertEqual(rep["overlay"]["verified_in_hyprland"], 1)
+                self.assertEqual(rep["overlay"]["missing"], ["SUPER + H"])
+                self.assertFalse(rep["healthy"])
+
+    def test_lock_screen_restore_window_and_print_alignment(self):
+        from engine.omnipal.profiles import LUA_DISPATCHERS
+        actions = {
+            a["id"]: a
+            for a in json.loads((PROJECT_ROOT / "schema" / "actions.json").read_text(encoding="utf-8"))["actions"]
+        }
+        self.assertEqual(actions["lock_screen"]["default_arg"], "omarchy-system-lock")
+
+        rw_lua = LUA_DISPATCHERS["restore_window"]
+        self.assertIn("omarchy-floating-workspace", rw_lua)
+        self.assertIn("omni-profile snap restore", rw_lua)
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                e = OmniPalEngine(PROJECT_ROOT)
+                core_by_key = {b["key"]: b["action"] for b in e.omarchy_core_bindings()}
+        self.assertEqual(core_by_key.get("Print"), "screenshot_interactive")
+
+    def test_daemon_coalesces_double_configreloaded_burst(self):
+        import socket
+        import threading
+        import time
+        from engine.omnipal import daemon
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / ".socket2.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(2)
+            srv.settimeout(2.0)
+
+            stop_event = threading.Event()
+            reload_times = []
+            first_done = threading.Event()
+            second_done = threading.Event()
+
+            def fake_reload(eng):
+                reload_times.append(time.monotonic())
+                if len(reload_times) == 1:
+                    first_done.set()
+                elif len(reload_times) == 2:
+                    second_done.set()
+
+            mock_engine = unittest.mock.MagicMock()
+            conn = None
+            worker = None
+            try:
+                with (
+                    unittest.mock.patch.object(daemon, "find_socket2_path", return_value=sock_path),
+                    unittest.mock.patch.object(daemon, "_settle_on_connect"),
+                    unittest.mock.patch.object(daemon, "_handle_config_reload", side_effect=fake_reload),
+                ):
+                    worker = threading.Thread(
+                        target=daemon._watch_hyprland_socket2,
+                        args=(mock_engine, stop_event),
+                        kwargs={"reload_settle_delay": 0.06},
+                        daemon=True,
+                    )
+                    worker.start()
+
+                    conn, _ = srv.accept()
+                    conn.sendall(b"configreloaded>>\n")
+                    time.sleep(0.025)
+                    t_second = time.monotonic()
+                    conn.sendall(b"configreloaded>>\n")
+
+                    self.assertTrue(first_done.wait(1.5), "First coalesced reload did not fire")
+                    time.sleep(0.03)
+                    self.assertEqual(len(reload_times), 1)
+                    self.assertGreaterEqual(reload_times[0], t_second)
+
+                    conn.sendall(b"configreloaded>>\n")
+                    self.assertTrue(second_done.wait(1.5), "Subsequent reload was suppressed")
+                    self.assertEqual(len(reload_times), 2)
+            finally:
+                stop_event.set()
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                if worker is not None:
+                    worker.join(timeout=2.0)
+                    self.assertFalse(worker.is_alive())
+
+    def test_write_workspace_layout_file_is_idempotent(self):
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._write_workspace_layout_file("1", "floating")
+                mode_file = e._workspace_layouts_dir() / "1.lua"
+                self.assertTrue(mode_file.exists())
+                st1 = mode_file.stat()
+
+                e._write_workspace_layout_file("1", "floating")
+                st2 = mode_file.stat()
+                self.assertEqual(st2.st_ino, st1.st_ino)
+                self.assertEqual(st2.st_mtime_ns, st1.st_mtime_ns)
+
+                e._write_workspace_layout_file("1", "scrolling")
+                self.assertIn('mode = "scrolling"', mode_file.read_text(encoding="utf-8"))
+
+
+class TestV2EngineHardening(unittest.TestCase):
+    """v2.0.0 backend hardening: durable layout ledger, reinject identity, workspace events, locks."""
+
+    def tearDown(self):
+        _ensure_global_test_env()
+        super().tearDown()
+
+    def _isolated_env(self, tmp_path: Path) -> dict:
+        cfg = tmp_path / "cfg"
+        run = tmp_path / "rt"
+        state = tmp_path / "state"
+        for d in (cfg, run, state):
+            d.mkdir(parents=True, exist_ok=True)
+        return {
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": str(cfg),
+            "XDG_RUNTIME_DIR": str(run),
+            "XDG_STATE_HOME": str(state),
+            "OMNIPAL_CONFIG_DIR": str(cfg / "omnipal"),
+            "OMNIPAL_RUN_DIR": str(run / "omnipal"),
+            "OMNIPAL_USER_PROFILES_DIR": str(cfg / "omnipal" / "profiles"),
+            "OMNIPAL_DRY_RUN": "1",
+        }
+
+    def test_workspace_layout_ledger_survives_tmpfs_wipe(self):
+        """A reboot (tmpfs wiped) must not record OmniPal's own floating template as the original layout."""
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                sock_path = t / "sock"
+                sock_path.touch()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._find_socket2_path = lambda: Path(sock_path)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                e._ensure_hyprbars_if_floating = lambda: None
+                e._default_workspace_layout = lambda: "dwindle"
+                e.get_active_workspace_info = lambda: {"id": 1}
+                e._current_workspace_layout = lambda ws_id: "dwindle"
+                e._write_state("mac", 0, policy="floating")
+                self.assertTrue(e._apply_window_policy(force=True))
+                self.assertEqual(e._saved_workspace_layouts, {"1": "dwindle"})
+                lua_file = Path(env["XDG_STATE_HOME"]) / "omarchy" / "workspace-layouts" / "1.lua"
+                self.assertTrue(lua_file.exists())
+                ledger = _paths.workspace_layouts_ledger_file_path()
+                self.assertTrue(ledger.exists())
+                self.assertEqual(
+                    json.loads(ledger.read_text(encoding="utf-8"))["workspaces"]["1"]["layout"],
+                    "dwindle",
+                )
+
+                # Simulate reboot: the tmpfs run dir (state + applied mode) is gone.
+                shutil.rmtree(_paths.RUN_DIR, ignore_errors=True)
+                _paths._resolve_run_dir()
+                e2 = OmniPalEngine(PROJECT_ROOT)
+                e2._find_socket2_path = lambda: Path(sock_path)
+                e2._eval_lua = lambda code: True
+                e2._eval_lua_strict = lambda code: True
+                e2._ensure_hyprbars_if_floating = lambda: None
+                e2._default_workspace_layout = lambda: "dwindle"
+                e2.get_active_workspace_info = lambda: {"id": 1}
+                e2._write_state("mac", 0, policy="floating")
+                self.assertTrue(e2._apply_window_policy(force=True))
+                # The stale `mode = "floating"` file must not become the "original".
+                self.assertEqual(e2._saved_workspace_layouts.get("1"), "dwindle")
+
+                self.assertTrue(e2.teardown())
+                self.assertFalse(lua_file.exists())
+                self.assertEqual(e2._saved_workspace_layouts, {})
+                self.assertFalse(ledger.exists(), "ledger must be removed once layouts are restored")
+
+    def test_template_file_is_not_treated_as_original(self):
+        """Without a ledger, a marked OmniPal template returns the default layout without
+        falling through to `omarchy-hyprland-workspace-layout-current` (which would echo it back)."""
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                layouts = Path(env["XDG_STATE_HOME"]) / "omarchy" / "workspace-layouts"
+                layouts.mkdir(parents=True)
+                (layouts / "1.lua").write_text(
+                    '-- omnipal-managed\no.workspace_mode({ workspace = "1", mode = "floating" })\n',
+                    encoding="utf-8",
+                )
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._default_workspace_layout = lambda: "dwindle"
+                # Even if omarchy-hyprland-workspace-layout-current is present and would
+                # echo "floating", a marked template must short-circuit to default layout.
+                def fake_cli(cmd, *a, **kw):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="floating\n", stderr="")
+                with unittest.mock.patch("engine.omnipal.window_ops.shutil.which", return_value="/usr/bin/omarchy-hyprland-workspace-layout-current"), \
+                     unittest.mock.patch("engine.omnipal.window_ops.subprocess.run", side_effect=fake_cli):
+                    self.assertEqual(e._current_workspace_layout("1"), "dwindle")
+
+    def test_native_omarchy_format_file_without_marker_survives_teardown(self):
+        """Native Omarchy layout files (no -- omnipal-managed marker) must never be deleted
+        by teardown, and must be recognized and backed up if OmniPal later overrides that ws."""
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                layouts = Path(env["XDG_STATE_HOME"]) / "omarchy" / "workspace-layouts"
+                layouts.mkdir(parents=True)
+                native_scroll = layouts / "5.lua"
+                native_float = layouts / "6.lua"
+                scroll_content = 'o.workspace_mode({ workspace = "5", mode = "scrolling" })\n'
+                float_content = 'o.workspace_mode({ workspace = "6", mode = "floating" })\n'
+                native_scroll.write_text(scroll_content, encoding="utf-8")
+                native_float.write_text(float_content, encoding="utf-8")
+
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                self.assertEqual(e._current_workspace_layout("5"), "scrolling")
+                self.assertEqual(e._current_workspace_layout("6"), "floating")
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertTrue(e.teardown())
+                self.assertTrue(native_scroll.exists(), "native scrolling layout must survive teardown")
+                self.assertTrue(native_float.exists(), "native floating layout must survive teardown")
+                self.assertEqual(native_scroll.read_text(encoding="utf-8"), scroll_content)
+                self.assertEqual(native_float.read_text(encoding="utf-8"), float_content)
+                self.assertNotIn("已清理", buf.getvalue())
+
+    def test_user_custom_layout_file_is_backed_up_and_restored_verbatim(self):
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                sock_path = t / "sock"
+                sock_path.touch()
+                layouts = Path(env["XDG_STATE_HOME"]) / "omarchy" / "workspace-layouts"
+                layouts.mkdir(parents=True)
+                custom = (
+                    '-- my custom layout note\n'
+                    'o.workspace_mode({ workspace = "1", mode = "scrolling" })\n'
+                )
+                mode_file = layouts / "1.lua"
+                mode_file.write_text(custom, encoding="utf-8")
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._find_socket2_path = lambda: Path(sock_path)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                e._ensure_hyprbars_if_floating = lambda: None
+                e._default_workspace_layout = lambda: "dwindle"
+                e.get_active_workspace_info = lambda: {"id": 1}
+                e._write_state("mac", 0, policy="floating")
+                self.assertTrue(e._apply_window_policy(force=True))
+                self.assertEqual(e._saved_workspace_layouts.get("1"), "scrolling")
+                self.assertEqual(e._layout_file_backups.get("1"), custom)
+                self.assertTrue(e.teardown())
+                self.assertEqual(mode_file.read_text(encoding="utf-8"), custom)
+                self.assertEqual(e._saved_workspace_layouts, {})
+
+    def test_teardown_cleans_orphan_template_without_ledger(self):
+        """Post-reboot marked residue with no ledger record is deleted, while unmarked native files stay."""
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            env = self._isolated_env(t)
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                layouts = Path(env["XDG_STATE_HOME"]) / "omarchy" / "workspace-layouts"
+                layouts.mkdir(parents=True)
+                orphan = layouts / "7.lua"
+                orphan.write_text(
+                    '-- omnipal-managed\no.workspace_mode({ workspace = "7", mode = "floating" })\n',
+                    encoding="utf-8",
+                )
+                native = layouts / "8.lua"
+                native.write_text(
+                    'o.workspace_mode({ workspace = "8", mode = "floating" })\n',
+                    encoding="utf-8",
+                )
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._eval_lua_strict = lambda code: True
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertTrue(e.teardown())
+                self.assertFalse(orphan.exists())
+                self.assertTrue(native.exists(), "unmarked native layout file must not be removed")
+                self.assertIn("已清理", buf.getvalue())
+
+    def test_reinject_excludes_own_overlay_from_native_ledger(self):
+        """Same combo with own R[101] + native R[7]: reinject stashes only R[7], count == 1."""
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                from engine.omnipal import paths as _paths
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                sig = (64, "E")
+                own = {"action": "file_manager", "combo": "SUPER + E", "name": "文件管理器"}
+                native = {"modmask": 64, "key": "E", "dispatcher": "__lua", "arg": "7",
+                          "description": "File manager"}
+                own_bind = {"modmask": 64, "key": "E", "dispatcher": "__lua", "arg": "101",
+                            "description": "文件管理器"}
+                overlay = [own]
+                evals = []
+                e._eval_lua = lambda code: evals.append(code) or True
+                e._live_bind_counts = lambda: {sig: 2}
+                e._live_bind_details = lambda: {sig: [dict(own_bind), dict(native)]}
+                e._get_active_overlay = lambda: overlay
+                e._write_active_overlay = lambda recs: overlay.clear() or overlay.extend(recs) or True
+                e._write_state = lambda *a, **k: None
+                e._reload_hyprland = lambda: True
+                e._apply_window_policy = lambda *a, **k: True
+                self.assertTrue(e._reinject_active_bindings("windows"))
+                code = "\n".join(evals)
+                self.assertIn("R[7]", code)
+                self.assertNotIn("R[101]", code)
+                rec = {b["combo"]: b for b in overlay}
+                self.assertTrue(rec["SUPER + E"].get("native_unbound"))
+                self.assertEqual(rec["SUPER + E"].get("native_count"), 1)
+
+    def test_strip_overlay_fails_safe_instead_of_guessing(self):
+        from engine.omnipal.hypr_ipc import strip_overlay_from_details
+        details = {(64, "E"): [{"description": "File manager", "dispatcher": "__lua", "arg": "7"}]}
+        self.assertIsNone(
+            strip_overlay_from_details(details, [{"combo": "SUPER + E", "name": "文件管理器"}])
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                from engine.omnipal import paths as _paths
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._live_bind_counts = lambda: {(64, "E"): 1}
+                e._live_bind_details = lambda: {
+                    (64, "E"): [{"description": "File manager", "dispatcher": "__lua", "arg": "7"}]
+                }
+                counts, details, known = e._native_state([{"combo": "SUPER + E", "name": "文件管理器"}])
+                self.assertFalse(known)
+                self.assertEqual(counts, {})
+
+    def test_native_stash_and_restore_from_live_snapshot(self):
+        from engine.omnipal.hypr_ipc import _native_stash_lua, _native_unstash_lua
+        fc = _FakeCompositor([("SUPER + E", "File manager")])
+        native = fc.details()[(64, "E")][0]
+        stash = _native_stash_lua("SUPER + E", [native], 1)
+        self.assertIsNotNone(stash)
+        self.assertTrue(fc.eval(stash))
+        fc.unbind("SUPER + E")
+        self.assertNotIn((64, "E"), fc.details())
+        self.assertTrue(fc.eval(_native_unstash_lua("SUPER + E", 1)))
+        self.assertEqual(fc.by_desc("File manager"), 1)
+
+    def test_workspace_event_applies_policy_and_teardown_restores_all(self):
+        from engine.omnipal import daemon, paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                fd, sock_path = tempfile.mkstemp(prefix="omnipal-ws-sock-")
+                os.close(fd)
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._find_socket2_path = lambda: Path(sock_path)
+                evals = []
+                e._eval_lua = lambda code: evals.append(code) or True
+                e._eval_lua_strict = lambda code: evals.append(code) or True
+                e._ensure_hyprbars_if_floating = lambda: None
+                e._default_workspace_layout = lambda: "dwindle"
+                e._current_workspace_layout = lambda ws_id: "dwindle"
+                e._get_applied_window_mode = lambda: "tiled"
+                e._write_state("windows", 0, policy="floating")
+                try:
+                    self.assertTrue(e.apply_window_policy_to_workspace("2"))
+                    self.assertEqual(e._saved_workspace_layouts.get("2"), "dwindle")
+                    self.assertTrue(any('workspace = "2", mode = "floating"' in c for c in evals))
+                    self.assertTrue(e.apply_window_policy_to_workspace("3"))
+                    self.assertEqual(e._saved_workspace_layouts.get("3"), "dwindle")
+                    evals.clear()
+                    self.assertTrue(e.teardown())
+                    strict = "\n".join(evals)
+                    self.assertIn('workspace = "2", mode = "dwindle"', strict)
+                    self.assertIn('workspace = "3", mode = "dwindle"', strict)
+                    self.assertEqual(e._saved_workspace_layouts, {})
+                finally:
+                    Path(sock_path).unlink(missing_ok=True)
+
+        self.assertEqual(daemon._workspace_id_from_event("workspace>>2"), "2")
+        self.assertEqual(daemon._workspace_id_from_event("workspacev2>>4,4"), "4")
+        self.assertIsNone(daemon._workspace_id_from_event("activewindow>>firefox,title"))
+
+    def test_engine_lock_serializes_threads(self):
+        import threading
+        import time
+        from engine.engine import engine_lock
+
+        order = []
+        first_inside = threading.Event()
+
+        def worker(tag):
+            with engine_lock(timeout=5.0):
+                order.append(("enter", tag))
+                first_inside.set()
+                time.sleep(0.1)
+                order.append(("exit", tag))
+
+        a = threading.Thread(target=worker, args=("a",))
+        b = threading.Thread(target=worker, args=("b",))
+        a.start()
+        self.assertTrue(first_inside.wait(2.0))
+        b.start()
+        a.join(timeout=5.0)
+        b.join(timeout=5.0)
+        self.assertEqual([o[0] for o in order], ["enter", "exit", "enter", "exit"])
+
+    def test_constructor_is_read_only(self):
+        from engine.omnipal import paths as _paths
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                _paths._resolve_run_dir()
+                OmniPalEngine(PROJECT_ROOT)
+                self.assertFalse(_paths.SNAP_LAYOUTS_FILE.exists())
+                self.assertFalse(_paths.BASELINE_FILE.exists())
+                self.assertFalse(_paths.STATE_FILE.exists())
+
+    def test_switch_rolls_back_when_overlay_ledger_write_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            with unittest.mock.patch.dict(os.environ, env):
+                from engine.omnipal import paths as _paths
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e._eval_lua = lambda code: True
+                e._live_bind_counts = lambda: {}
+                e._live_bind_details = lambda: {}
+                e._write_active_overlay = lambda recs: False
+                e._apply_window_policy = lambda *a, **k: True
+                e.get_persistence_status = lambda: {"enabled": False}
+                self.assertFalse(e.switch_mode("windows"))
+                self.assertFalse(_paths.OVERLAY_FILE.exists())
+
+    def test_toggle_titlebars_fails_when_hyprbars_unloaded(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._isolated_env(Path(td))
+            env["OMNIPAL_DRY_RUN"] = "0"
+            with unittest.mock.patch.dict(os.environ, env):
+                from engine.omnipal import paths as _paths, hypr_ipc
+                _paths._resolve_run_dir()
+                e = OmniPalEngine(PROJECT_ROOT)
+                e.get_titlebars_status = lambda: False
+                persisted = []
+                e.set_persistence = lambda *a, **k: persisted.append(1) or True
+                with unittest.mock.patch.object(hypr_ipc, "query_plugins", return_value=[]):
+                    self.assertIsNone(e.toggle_titlebars())
+                    self.assertFalse(e.set_titlebars(True))
+                self.assertEqual(persisted, [], "failed toggle must not touch persistence")
+
+    def test_version_is_2_0_0(self):
+        from engine.omnipal.version import __version__
+        self.assertEqual(__version__, "2.0.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

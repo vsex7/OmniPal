@@ -1,8 +1,13 @@
 #!/bin/sh
 # Minimal hyprctl stub so tests run outside Hyprland (CI, containers).
+[ "$1" = "-j" ] && shift
 case "$1" in
   eval|dispatch|keyword|--batch|reload) echo ok ;;
-  getoption) echo '{"option":"'"$2"'","custom":"10 10 10 10","int":10}' ;;
+  getoption)
+    opt=$(printf '%s' "$2" | tr -d '"\\')
+    echo '{"option":"'"$opt"'","int":0,"bool":false,"set":false}'
+    ;;
+  plugin) echo '[]' ;;
   cursorpos) echo '960, 540' ;;
   monitors) echo '[{"id":0,"name":"FAKE-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"focused":true,"transform":0,"reserved":[0,0,0,0],"activeWorkspace":{"id":1}}]' ;;
   clients|binds) echo '[]' ;;

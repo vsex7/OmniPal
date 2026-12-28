@@ -13,24 +13,25 @@ def _resolve_run_dir() -> Path:
             d = Path(xdg) / "omnipal"
         else:
             d = Path(f"/run/user/{os.getuid()}/omnipal")
-    global RUN_DIR, STATE_FILE, OVERLAY_FILE, SNAP_FILE, SNAP_LAYOUTS_FILE, PID_FILE, LOCK_FILE, APPLIED_WINDOW_MODE_FILE, BASELINE_FILE, APP_RULE_STATE_FILE, FLOATED_BY_OMNIPAL_FILE
+    global RUN_DIR, STATE_FILE, OVERLAY_FILE, SNAP_FILE, SNAP_HISTORY_FILE, SNAP_LAYOUTS_FILE, PID_FILE, LOCK_FILE, APPLIED_WINDOW_MODE_FILE, BASELINE_FILE, APP_RULE_STATE_FILE
     RUN_DIR = d
     STATE_FILE = d / "state.json"
     OVERLAY_FILE = d / "active_overlay.json"
     SNAP_FILE = d / "snap.json"
+    SNAP_HISTORY_FILE = d / "snap_history.json"
     SNAP_LAYOUTS_FILE = d / "snap_layouts.json"
     PID_FILE = d / "daemon.pid"
     LOCK_FILE = d / "engine.lock"
     APPLIED_WINDOW_MODE_FILE = d / "applied_window_mode"
     BASELINE_FILE = d / "baseline_bindings.json"
     APP_RULE_STATE_FILE = d / "app_rule.json"
-    FLOATED_BY_OMNIPAL_FILE = d / "floated_by_omnipal.json"
     return d
 
 RUN_DIR = _resolve_run_dir()
 STATE_FILE = RUN_DIR / "state.json"
 OVERLAY_FILE = RUN_DIR / "active_overlay.json"
 SNAP_FILE = RUN_DIR / "snap.json"
+SNAP_HISTORY_FILE = RUN_DIR / "snap_history.json"
 SNAP_LAYOUTS_FILE = RUN_DIR / "snap_layouts.json"
 PID_FILE = RUN_DIR / "daemon.pid"
 APP_RULE_STATE_FILE = RUN_DIR / "app_rule.json"
@@ -38,7 +39,6 @@ APP_RULE_STATE_FILE = RUN_DIR / "app_rule.json"
 LOCK_FILE = RUN_DIR / "engine.lock"
 APPLIED_WINDOW_MODE_FILE = RUN_DIR / "applied_window_mode"
 BASELINE_FILE = RUN_DIR / "baseline_bindings.json"
-FLOATED_BY_OMNIPAL_FILE = RUN_DIR / "floated_by_omnipal.json"
 
 def resolve_user_profiles_dir() -> Path:
     """Resolves the user custom profiles directory, honoring OMNIPAL_USER_PROFILES_DIR and XDG."""
@@ -61,8 +61,22 @@ def resolve_config_dir() -> Path:
     return Path.home() / ".config" / "omnipal"
 
 def persistence_file_path() -> Path:
-    """The single explicit opt-in persistence file. Never touched unless the user enables it."""
+    """Persistence config (~/.config/omnipal/persistence.json); enabled by default unless disabled via `persist disable`."""
     return resolve_config_dir() / "persistence.json"
+
+
+def workspace_layouts_ledger_file_path() -> Path:
+    """Durable per-workspace original-layout ledger (~/.config/omnipal/workspace_layouts_ledger.json).
+
+    Unlike the tmpfs state.json copy, this survives a reboot so a stale OmniPal
+    workspace template is never mistaken for the user's original layout.
+    """
+    return resolve_config_dir() / "workspace_layouts_ledger.json"
+
+
+# Resolved at import for callers that prefer the constant; runtime code uses the
+# function so an OMNIPAL_CONFIG_DIR change is honored immediately.
+WORKSPACE_LAYOUTS_LEDGER_FILE = workspace_layouts_ledger_file_path()
 
 def policy_audit_log_path() -> Path:
     return resolve_config_dir() / "policy-audit.log"

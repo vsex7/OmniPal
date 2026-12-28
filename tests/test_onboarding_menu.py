@@ -15,7 +15,20 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from engine import onboarding  # noqa: E402
 
-OMARCHY_TEMPLATE = Path(os.environ.get("OMARCHY_REF", "/workspace/ref/omarchy")) / "config" / "omarchy" / "extensions" / "omarchy-menu.jsonc"
+def _find_omarchy_ref() -> Path:
+    candidates = [
+        os.environ.get("OMARCHY_REF"),
+        "/usr/share/omarchy",
+        os.environ.get("OMARCHY_PATH"),
+        "/workspace/ref/omarchy",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_dir():
+            return Path(cand)
+    return Path("/usr/share/omarchy")
+
+
+OMARCHY_TEMPLATE = _find_omarchy_ref() / "config" / "omarchy" / "extensions" / "omarchy-menu.jsonc"
 PROFILES = [
     {"id": "windows", "name": "Windows 11 习惯模式", "description": "d"},
     {"id": "mac", "name": "macOS 习惯模式", "description": ""},
@@ -65,6 +78,7 @@ class MenuExtensionTest(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.cfg = Path(self.td.name) / "omnipal"
+        self.cli = Path(self.td.name) / ".local/bin/omni-profile"
         self.menu = Path(self.td.name) / "omarchy" / "extensions" / "omarchy-menu.jsonc"
         self.menu.parent.mkdir(parents=True)
 
@@ -75,7 +89,7 @@ class MenuExtensionTest(unittest.TestCase):
         return OMARCHY_TEMPLATE.read_text(encoding="utf-8") if OMARCHY_TEMPLATE.exists() else TEMPLATE_FALLBACK
 
     def install(self):
-        return onboarding.menu_install(PROFILES, "/home/u/.local/bin/omni-profile", self.menu, self.cfg)
+        return onboarding.menu_install(PROFILES, str(self.cli), self.menu, self.cfg)
 
     def test_install_into_template_and_uninstall_restores(self):
         orig = self.template()
@@ -85,7 +99,7 @@ class MenuExtensionTest(unittest.TestCase):
         items = onboarding.parse_menu_items(self.menu.read_text(encoding="utf-8"))
         self.assertEqual(items["setup.omnipal"]["label"], "快捷键模式")
         self.assertIn("omnipal", items["setup.omnipal"]["aliases"])
-        self.assertEqual(items["setup.omnipal.mode-mac"]["action"], "'/home/u/.local/bin/omni-profile' switch mac")
+        self.assertEqual(items["setup.omnipal.mode-mac"]["action"], f"'{self.cli}' switch mac")
         self.assertIn("== mac ]]", items["setup.omnipal.mode-mac"]["checked"])
         self.assertIn("omni.settings", items["setup.omnipal.settings"]["action"])
         self.assertEqual(items["setup.omnipal.cheatsheet"]["label"], "速查表")
@@ -205,11 +219,18 @@ class PluginWiringTest(unittest.TestCase):
         cs = (PROJECT_ROOT / "plugins" / "omni.cheat-sheet" / "CheatSheet.qml").read_text(encoding="utf-8")
         st = (PROJECT_ROOT / "plugins" / "omni.settings" / "SettingsPanel.qml").read_text(encoding="utf-8")
         self.assertIn('import "Takeovers.js" as Takeovers', cs)
-        self.assertIn("doctor --json", cs)
+        self.assertIn("cheatsheet --bundle --json", cs)
+        self.assertIn("Takeovers.parseDoctor(bundle.doctor", cs)
         self.assertIn("原来的功能：", cs)
-        self.assertIn("doctor --json", st)
-        self.assertIn("onboarding claim --json", cs)
+        self.assertIn('"onboarding", "claim", "--json"', cs)
         self.assertIn("guideShown", cs)
+        self.assertIn("omni.settings", cs)
+        self.assertIn('import "Takeovers.js" as Takeovers', st)
+        self.assertNotIn("doctorProc", st)
+        self.assertNotIn("doctor --json", st)
+        self.assertIn("Takeovers.prettyCombo", st)
+        self.assertIn('"cheatsheet", "--json"', st)
+        self.assertIn('"--", cls', st)
 
 
 if __name__ == "__main__":

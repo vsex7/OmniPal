@@ -1,8 +1,7 @@
-import json, pathlib, re, shutil, subprocess, unittest
+import pathlib, re, unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGINS = ROOT / "plugins"
-TOKENS = PLUGINS / "shared" / "Tokens.js"
 HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 RAW_RGBA = re.compile(r"Qt\.rgba\(\s*[\d.]")
 
@@ -17,12 +16,24 @@ class DesignTokenTests(unittest.TestCase):
             for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
                 if HEX.search(line):
                     hits.append(f"{f.relative_to(ROOT)}:{n}: {line.strip()}")
-        self.assertEqual(hits, [], "hardcoded hex colours outside Tokens.js:\n" + "\n".join(hits))
+        self.assertEqual(hits, [], "hardcoded hex colours in QML:\n" + "\n".join(hits))
 
     def test_no_literal_rgba_in_qml(self):
         hits = [f"{f.relative_to(ROOT)}:{n}" for f in self.qml_files()
                 for n, l in enumerate(f.read_text(encoding="utf-8").splitlines(), 1) if RAW_RGBA.search(l)]
         self.assertEqual(hits, [])
+
+    def test_no_qt_darker_or_lighter_in_qml(self):
+        rx = re.compile(r"\bQt\.(darker|lighter)\(")
+        hits = [f"{f.relative_to(ROOT)}:{n}: {l.strip()}" for f in self.qml_files()
+                for n, l in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+                if not l.lstrip().startswith("//") and rx.search(l)]
+        self.assertEqual(hits, [], "Qt.darker/Qt.lighter breaks light themes:\n" + "\n".join(hits))
+
+    def test_cheatsheet_preserves_menu_background_alpha(self):
+        src = (PLUGINS / "omni.cheat-sheet" / "CheatSheet.qml").read_text(encoding="utf-8")
+        self.assertIn("property color background: Commons.Color.menu.background", src)
+        self.assertNotIn("Qt.rgba(_menuBg", src)
 
     def test_no_literal_monospace_font(self):
         hits = [f"{f.relative_to(ROOT)}:{n}" for f in self.qml_files()
@@ -48,23 +59,18 @@ class DesignTokenTests(unittest.TestCase):
             self.assertIn("Commons.Color.menu", s, f.name)
             self.assertIn("Style.", s, f.name)
 
-    @unittest.skipUnless(shutil.which("node"), "node not installed")
-    def test_colors_toml_parser_and_fallback(self):
-        js = TOKENS.read_text(encoding="utf-8").replace(".pragma library", "")
-        toml = json.dumps('mode = "dark"\n# comment\naccent = "#ff0000"\nred = "#112233"\nbogus = "nope"\n')
-        script = js + f"""
-var Qt = {{ color: function(c){{return {{r:0,g:0,b:0}};}}, rgba: function(){{return 'rgba';}} }};
-var p = mergePalette(parseColorsToml({toml}));
-var t = build(null, p);
-console.log(JSON.stringify([p.accent, p.red, p.background, p.bogus || null, t.danger, t.accent, modeColors(p).omarchy]));
-"""
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(json.loads(out), ["#ff0000", "#112233", "#1a1b26", None, "#112233", "#ff0000", "#9ece6a"])
-
-    def test_tokens_radius_is_omarchy_flat(self):
-        s = TOKENS.read_text(encoding="utf-8")
-        self.assertIn("radius = { none: 0, sm: 0, md: 0", s)
-        self.assertIn("normal: 2", s)
+    def test_plugins_use_native_corner_radius_and_no_tokens_copy(self):
+        self.assertFalse((PLUGINS / "shared" / "Tokens.js").exists())
+        for p_dir in sorted(PLUGINS.glob("omni.*/")):
+            self.assertFalse((p_dir / "Tokens.js").exists(), f"stale Tokens.js copy in {p_dir.name}")
+        literal_radius = re.compile(r"\bradius:\s*\d+\b")
+        hits = [
+            f"{f.relative_to(ROOT)}:{n}: {l.strip()}"
+            for f in self.qml_files()
+            for n, l in enumerate(f.read_text(encoding="utf-8").splitlines(), 1)
+            if not l.lstrip().startswith("//") and literal_radius.search(l)
+        ]
+        self.assertEqual(hits, [], "hardcoded numeric radius in QML:\n" + "\n".join(hits))
 
 
     # ---- designer gap list (native Omarchy look) --------------------------
@@ -87,7 +93,7 @@ console.log(JSON.stringify([p.accent, p.red, p.background, p.bogus || null, t.da
         self.assertEqual(self._hits(r"[\U0001F000-\U0001FAFF\u2600-\u27BF]"), [])
 
     def test_no_bold_caps_or_tracking(self):
-        self.assertEqual(self._hits(r"font\.bold|letterSpacing|toUpperCase\(|Font\.Bold|Font\.DemiBold"), [])
+        self.assertEqual(self._hits(r"font\.bold|font\.letterSpacing|font\.capitalization|Font\.Bold|Font\.DemiBold"), [])
 
     def test_no_hover_lift_animation(self):
         self.assertEqual(self._hits(r"Behavior on (scale|y)\b"), [])

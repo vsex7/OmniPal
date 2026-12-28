@@ -188,6 +188,14 @@
       "default_arg": "omni-profile snap layouts"
     },
     {
+      "id": "snap_undo",
+      "name": "撤回上次窗口大小",
+      "category": "snap",
+      "description": "将当前窗口还原至上一次贴靠或调整大小前的尺寸与位置",
+      "dispatcher": "exec",
+      "default_arg": "omni-profile snap undo"
+    },
+    {
       "id": "app_launcher",
       "name": "应用启动器/全局搜索",
       "category": "launcher",
@@ -209,7 +217,7 @@
       "category": "system",
       "description": "立即锁定当前桌面会话",
       "dispatcher": "exec",
-      "default_arg": "loginctl lock-session"
+      "default_arg": "omarchy-system-lock"
     },
     {
       "id": "screenshot_region",
@@ -225,7 +233,15 @@
       "category": "tools",
       "description": "截取当前屏幕的完整画面",
       "dispatcher": "exec",
-      "default_arg": "omarchy-capture-screenshot output"
+      "default_arg": "omarchy-capture-screenshot fullscreen"
+    },
+    {
+      "id": "screenshot_interactive",
+      "name": "交互式截图",
+      "category": "tools",
+      "description": "呼出 Omarchy 原生交互式截图工具（框选、回车截窗、Ctrl+回车全屏）",
+      "dispatcher": "exec",
+      "default_arg": "omarchy-capture-screenshot"
     },
     {
       "id": "clipboard_history",
@@ -273,7 +289,7 @@
       "category": "navigation",
       "description": "已由 Omarchy 4.5 原生 Dock 替代，保留此动作以兼容用户自定义旧配置",
       "dispatcher": "exec",
-      "default_arg": "omarchy dock autohide toggle"
+      "default_arg": "omni-profile dock toggle"
     },
     {
       "id": "omni_settings",
@@ -321,7 +337,8 @@
       "category": "omarchy",
       "description": "随时随地呼出全能 AI 编码与系统助理终端（Omarchy 4.5 原生）",
       "dispatcher": "__lua",
-      "default_arg": ""
+      "default_arg": "",
+      "display_only": true
     },
     {
       "id": "omarchy_superwhisper",
@@ -329,7 +346,7 @@
       "category": "omarchy",
       "description": "全局极速语音转文字与听写助理（Omarchy 4.5 原生）",
       "dispatcher": "exec",
-      "default_arg": "omarchy-dictation"
+      "default_arg": "omarchy-dictation toggle"
     },
     {
       "id": "omarchy_input_method",
@@ -337,7 +354,8 @@
       "category": "omarchy",
       "description": "无缝循环切换系统输入法（Omarchy 4.5 原生）",
       "dispatcher": "__lua",
-      "default_arg": ""
+      "default_arg": "",
+      "display_only": true
     },
     {
       "id": "omarchy_workspace_layout",
@@ -345,7 +363,16 @@
       "category": "omarchy",
       "description": "在平铺 (Tiled)、滚动 (Scrolling)、浮动 (Floating) 间切换（Omarchy 4.5 原生）",
       "dispatcher": "__lua",
-      "default_arg": ""
+      "default_arg": "",
+      "display_only": true
+    },
+    {
+      "id": "cycle_workspace_layout",
+      "name": "切换工作区布局",
+      "category": "window",
+      "description": "循环切换当前工作区的平铺、浮动与滚动布局（Omarchy 原生）",
+      "dispatcher": "exec",
+      "default_arg": "omarchy-hyprland-workspace-layout-toggle"
     },
     {
       "id": "omarchy_wallpaper_switcher",

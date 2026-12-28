@@ -1,25 +1,27 @@
 # OmniPal Overview (`omni.overview`)
 
-现代化多任务全景空间概览与任务切换器（Exposé / Windows 11 Task View 风格）。
+单工作区环形窗口切换器与空间迁移视界（GTA 5 武器轮盘风格）。
 
 ## 功能特性
 
-- **高保真视觉设计**：参考现代任务切换舱设计，具有半透明磨砂遮罩、macOS 标题栏、应用矢量骨架图与纯白发光选中框。
-- **零像素抓取 (Zero Pixel Screenshots)**：严格遵循 AGENTS.md H-5 铁律，纯基于 Compositor 矢量元数据渲染，零开销、零延迟。
+- **极坐标武器轮盘渲染**：基于 `Canvas` 与 `OverlayWindow` 渲染当前活动工作区的真实窗口扇区，中心 Hero 面板显示图标、标题、工作区、布局与 PID/分辨率；窄屏（`<1400px`）自动缩放轮盘半径防止与右侧传送目标重叠。
+- **零像素抓取 (Zero Pixel Screenshots)**：严格遵循 `AGENTS.md` H-5 铁律，仅消费 `hyprctl -j` 元数据与 `Quickshell.iconPath` 图标，不抓取窗口像素缩略图。
+- **受控窗管调度**：所有窗口聚焦、关闭与跨工作区迁移均通过 `omni-profile window focus|close|move -- <addr>` 交由 Engine 统一执行（先校验 `^0x[0-9a-fA-F]+$`）。
+- **拖放迁移传送门 (`BlackHole`)**：长按窗口扇区拖拽至右侧传送框，即可将窗口静默迁移至目标工作区。
 - **全键盘流操作**：
-  - 直接打字：任何字母/数字/空格都进入搜索（与 Omarchy 启动器一致，输入 `kitty`、`xterm` 不会触发动作）
-  - `Tab` / `Shift+Tab` / 方向键（或 `Alt+h/j/k/l`）：在窗口间平滑穿梭
+  - 直接打字：支持英文与中文等 Unicode 窗口标题/类名实时模糊搜索（排除 `Ctrl` / `Meta` / `Alt` 组合键）
+  - `Tab` / `Shift+Tab` / 方向键 / `Alt+h/j/k/l`：在窗口扇区间循环选择
   - `Enter`：聚焦选定窗口并退出概览
-  - `Esc`：取消待确认的关闭 → 清空搜索 → 关闭概览
-  - `Delete` / `Alt+x`：关闭选中窗口——首次按下提示“再按一次关闭”，约 2 秒内再按才真正关闭（关闭无法撤销）
-  - `Alt+m`：把选中窗口发送到另一个工作区
-  - `Alt+1-9`：直达第 N 个窗口（与控制中心模式 `1-9` 同一范围；纯数字进入搜索）
-  - `Backspace`：只删除搜索字符，不会关闭窗口
-  - 鼠标左键：直接点击窗口聚焦激活
-- **多显示器支持**：自动适配所有连接的输出屏幕。
+  - `Esc`：取消待确认关闭 → 清空搜索 → 退出概览
+  - `Delete` / `Alt+x`：关闭选中窗口——首次按下提示「再按一次关闭」，~2 秒内再按才执行关闭（无撤销）
+  - `Alt+m`：把选中窗口移至目标工作区
+  - `Alt+1-9`：直达第 1–9 个窗口（纯数字键进入搜索）
+  - `Backspace`：删除搜索字符
+- **高 DPI 多屏适配**：自动读取当前 `focused` 显示器逻辑尺寸。
 
 ## 快捷键
 
+- 固定入口：`Super + Alt + O`
 - Windows 模式：`Super + Tab`
-- macOS 模式：`Super + Tab`
+- macOS 模式：`Super + Up`
 - 命令行唤出：`omarchy-shell shell toggle omni.overview`

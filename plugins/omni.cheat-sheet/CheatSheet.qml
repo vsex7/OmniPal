@@ -11,22 +11,15 @@ import "CheatSheetData.js" as SheetData
 import "Takeovers.js" as Takeovers
 import "I18n.js" as I18n
 
-// OmniPal 快捷键 HUD（omni.cheat-sheet）
+// OmniPal 快捷键对照表 HUD（omni.cheat-sheet）
 //
 // 职责边界（AGENTS.md 铁律 1/2/3/5）：
 //   • 只读展示：不注入绑定、不解绑、不写任何配置文件。
-//   • 键位数据只来自 Engine：`omni-profile cheatsheet [mode] --json`（Engine 侧
-//     再联合 schema/actions.json 与 profiles/*.json），当前模式与 Engine 状态来自
-//     `omni-profile status --json`。本文件不存在任何键位列表副本。
-//   • 一次进程调用同时拿两块数据：不轮询、不常驻。
+//   • 键位数据只来自 Engine：`omni-profile cheatsheet --bundle --json`（单次调用
+//     返回状态、各模式键位与接管差异；旧版 CLI 自动降级为分步读取）。本文件不存在任何键位副本。
 //   • 拿不到数据时展示可操作的提示文本，不抛异常（优雅降级）。
 Item {
   id: root
-
-  // ---- Theme ----------------------------------------------------------------
-  // Chrome is 100% native: qs.Commons Color.menu.* / Style.* + qs.Ui OverlayWindow,
-  // BorderSurface, Button, TextField, PanelSectionHeader, PanelSeparator — the same
-  // kit omarchy.emojis / omarchy.menu use. Only the five native colour roles.
 
   // ------------------------------------------------------- host contract
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
@@ -35,9 +28,17 @@ Item {
 
   // ---------------------------------------------------------- view state
   property bool opened: false
+  readonly property string cliPathEnv: (Quickshell.env("HOME") || "/root") + "/.local/bin:" + (Quickshell.env("PATH") || "/usr/local/bin:/usr/bin")
   property string langPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omnipal/language"
-  property string currentLang: "zh"
+  property string langOverride: ""
+  readonly property string currentLang: (root.langOverride === "en" || root.langOverride === "zh")
+    ? root.langOverride
+    : (String(Commons.I18n.language || "").trim().toLowerCase().slice(0, 2) === "zh" ? "zh" : "en")
   function t(text) { return I18n.t(text, root.currentLang) }
+
+  onCurrentLangChanged: {
+    if (root.opened || root.hasAnyRows) root.applyFilter()
+  }
 
   FileView {
     id: langFile
@@ -46,92 +47,183 @@ Item {
     atomicWrites: true
     printErrors: false
     onLoaded: {
-      var txt = (text() || "").trim().toLowerCase()
-      if (txt === "en" || txt === "zh") root.currentLang = txt
+      const txt = (text() || "").trim().toLowerCase()
+      if (txt === "en" || txt === "zh") root.langOverride = txt
+      else root.langOverride = ""
     }
+    onLoadFailed: root.langOverride = ""
     onFileChanged: reload()
   }
-  // "" = 显示当前生效模式；非空 = 预览指定 Profile。
-  property string requestedMode: ""
 
   property var engineState: ({})
   property bool stateKnown: false
+  property var winRows: []
+  property var macRows: []
+  property var omaRows: []
+  readonly property bool hasAnyRows: root.winRows.length > 0 || root.macRows.length > 0 || root.omaRows.length > 0
+
   property var groups: []
+  property var categories: []
+  property string selectedCategory: "all"
+  property string viewMode: "all" // "all" (4-col matrix) | "current" (focused active mode)
   property int bindingCount: 0
   property bool loading: false
   property string errorKind: ""
   property string errorMessage: ""
   property string errorCommand: ""
-  property var rawRows: []
   property string filterText: ""
-  property string filterCategory: "all"
-  property var categories: []
-  // 接管的原生快捷键（omni-profile doctor --json -> takeovers），见 Takeovers.js
   property var doctorData: null
   property var takeover: ({ status: "unknown", items: [], hint: "" })
-  // 上手指南：首次登录自动显示一次（omni-profile onboarding claim），之后按 G 或菜单重新打开
+  property var takeoverRows: []
+  property bool takeoverExpanded: false
   property bool guideShown: false
+  property var platformPref: ({})
+  readonly property string recommendedMode: String((root.platformPref && root.platformPref.recommended_profile) || "")
+  property string switchingMode: ""
+  property string guideError: ""
+  property var hoveredItem: null
+  property int fetchSeq: 0
 
-  // Live Modifier Highlight 状态：按住 Super/Alt/Ctrl/Shift 时高亮关联行与键帽
+  // Live Modifier Highlight 状态：按住 Super/Alt/Ctrl/Shift 时高亮当前模式匹配项
   property var liveMods: ({})
   property bool modsActive: false
 
-  // 顶部 Profile 快速预览胶囊（只有模式 id 与装饰图标，键位真值仍归 Engine，铁律 3）
-  readonly property var previewModes: [
-    { id: "windows", label: "windows" },
-    { id: "mac", label: "macos" },
-    { id: "omarchy", label: "omarchy" }
-  ]
+  readonly property string activeMode: root.stateKnown ? String(root.engineState.mode || "omarchy").toLowerCase() : "omarchy"
+  readonly property bool canFocusCurrentMode: root.activeMode === "windows" || root.activeMode === "mac" || root.activeMode === "omarchy"
+  readonly property bool isSingleModeView: root.viewMode === "current" && root.canFocusCurrentMode
+  readonly property string activeModeDisplayName: {
+    const known = SheetData.modeDisplayName(root.activeMode, root.currentLang)
+    if (root.activeMode === "windows" || root.activeMode === "mac" || root.activeMode === "omarchy") return known
+    return String((root.engineState && root.engineState.name) || known || root.activeMode)
+  }
+  readonly property string effectiveWindowModeLabel: {
+    const wm = String((root.engineState && root.engineState.effective_window_mode) || "").toLowerCase()
+    if (wm === "floating") return root.t("浮动")
+    if (wm === "scrolling") return root.t("滚动")
+    if (wm === "tiled") return root.t("平铺")
+    return ""
+  }
+  readonly property int activeBindingsCount: {
+    const n = Number(root.engineState && root.engineState.active_bindings_count)
+    return isNaN(n) || n < 0 ? 0 : n
+  }
+  property var appRule: null
+  readonly property string appRuleLabel: {
+    if (!root.appRule || !root.appRule.rule) return ""
+    const targetMode = SheetData.modeDisplayName(String(root.appRule.rule.mode || ""), root.currentLang)
+    return root.t("应用规则") + " · " + String(root.appRule.window_class || "") + " → " + targetMode
+  }
+  readonly property string engineStatusText: {
+    if (!root.stateKnown) return root.t("Engine 状态未知")
+    const st = String(root.engineState.status || "")
+    if (st === "stopped") return root.t("Engine 未运行")
+    const parts = [root.activeModeDisplayName]
+    if (root.effectiveWindowModeLabel !== "") parts.push(root.effectiveWindowModeLabel)
+    if (st === "active" && root.activeBindingsCount > 0) {
+      parts.push(root.currentLang === "en"
+        ? (root.activeBindingsCount + " " + root.t("项快捷键"))
+        : (root.activeBindingsCount + " 项"))
+    } else if (st === "native") {
+      parts.push(root.t("原生"))
+    }
+    if (root.appRuleLabel !== "") parts.push(root.appRuleLabel)
+    return parts.join(" · ")
+  }
 
   function applyFilter() {
-    var query = root.filterText.trim()
-    var queryRows = SheetData.filterRows(root.rawRows, query, "all")
-    root.categories = SheetData.extractCategories(queryRows)
-    var keep = false
-    for (var i = 0; i < root.categories.length; i++) {
-      if (root.categories[i].id === root.filterCategory) keep = true
-    }
-    if (!keep) root.filterCategory = "all"
-    var rows = root.filterCategory === "all"
-      ? queryRows
-      : SheetData.filterRows(root.rawRows, query, root.filterCategory)
-    var groups = SheetData.groupByCategory(rows)
-    root.takeover = Takeovers.forMode(root.doctorData, root.displayMode)
-    if (root.filterCategory === "all" && root.takeover.items.length > 0) {
-      var q = query.toLowerCase()
-      var items = []
-      for (var t = 0; t < root.takeover.items.length; t++) {
-        var e = root.takeover.items[t]
-        var row = { key: e.key, name: e.name + (e.fixed ? "（固定入口）" : ""), description: "原来的功能：" + e.was }
-        if (!q || (row.key + " " + e.combo + " " + row.name + " " + row.description).toLowerCase().indexOf(q) >= 0) items.push(row)
+    const query = root.filterText.trim()
+    const onlyMode = root.isSingleModeView ? root.activeMode : ""
+    let res = SheetData.buildMatrixGroups(
+      root.winRows, root.macRows, root.omaRows,
+      query, root.currentLang, root.selectedCategory, onlyMode
+    )
+    // If selectedCategory no longer exists after switching viewMode, fall back to "all".
+    let catValid = root.selectedCategory === "all"
+    if (!catValid && res.categories) {
+      for (let ci = 0; ci < res.categories.length; ci++) {
+        if (res.categories[ci].id === root.selectedCategory) { catValid = true; break }
       }
-      if (items.length > 0) groups.push({ id: "takeover", label: "接管的 Omarchy 原生快捷键", items: items })
     }
-    root.groups = groups
-    root.bindingCount = rows.length
+    if (!catValid) {
+      root.selectedCategory = "all"
+      res = SheetData.buildMatrixGroups(
+        root.winRows, root.macRows, root.omaRows,
+        query, root.currentLang, "all", onlyMode
+      )
+    }
+    root.categories = res.categories || []
+    root.groups = res.groups
+    root.bindingCount = res.count
+    root.hoveredItem = null
+
+    root.takeover = Takeovers.forMode(root.doctorData, root.activeMode, root.currentLang)
+    const tRows = []
+    if (root.takeover.items && root.takeover.items.length > 0) {
+      const q = query.toLowerCase()
+      for (let i = 0; i < root.takeover.items.length; i++) {
+        const e = root.takeover.items[i]
+        const row = {
+          key: e.key,
+          name: e.name + (e.fixed ? root.t("（固定入口）") : ""),
+          was: root.t("原来的功能：") + e.was
+        }
+        const hay = (SheetData.searchableKeyText(e.key, root.activeMode) + " " + e.combo + " " + row.name + " " + row.was).toLowerCase()
+        if (!q || hay.indexOf(q) >= 0) {
+          tRows.push(row)
+        }
+      }
+    }
+    root.takeoverRows = tRows
   }
 
-  function selectCategory(id) {
-    root.filterCategory = id
+  function selectCategory(catId) {
+    const next = String(catId || "all")
+    if (root.selectedCategory === next) return
+    root.selectedCategory = next
+    root.applyFilter()
+    body.contentY = 0
+    root.ensureCategoryPillVisible(next)
+  }
+
+  function cycleCategory(delta) {
+    if (!root.categories || root.categories.length <= 1) return
+    let idx = 0
+    for (let i = 0; i < root.categories.length; i++) {
+      if (root.categories[i].id === root.selectedCategory) { idx = i; break }
+    }
+    const n = root.categories.length
+    const nextIdx = (idx + delta + n) % n
+    root.selectCategory(root.categories[nextIdx].id)
+  }
+
+  function ensureCategoryPillVisible(catId) {
+    for (let i = 0; i < catRepeater.count; i++) {
+      const entry = root.categories[i]
+      const entryId = String((entry && entry.id) || "all")
+      const item = catRepeater.itemAt(i)
+      if (!item || entryId !== catId) continue
+      const left = item.x
+      const right = item.x + item.width
+      if (left < catFlick.contentX) {
+        catFlick.contentX = left
+      } else if (right > catFlick.contentX + catFlick.width) {
+        catFlick.contentX = Math.max(0, right - catFlick.width)
+      }
+      break
+    }
+  }
+
+  function setViewMode(mode) {
+    const next = mode === "current" ? "current" : "all"
+    if (root.viewMode === next) return
+    root.viewMode = next
     root.applyFilter()
     body.contentY = 0
   }
 
-  function cycleCategory(dir) {
-    var cats = root.categories
-    if (cats.length <= 1) return
-    var idx = 0
-    for (var i = 0; i < cats.length; i++) if (cats[i].id === root.filterCategory) idx = i
-    root.filterCategory = cats[(idx + dir + cats.length) % cats.length].id
-    root.applyFilter()
-    body.contentY = 0
-  }
-
-  function previewMode(id) {
-    if (root.requestedMode === id) return
-    root.requestedMode = id
-    root.filterCategory = "all"
-    root.refresh()
+  function toggleViewMode() {
+    if (!root.canFocusCurrentMode) return
+    root.setViewMode(root.viewMode === "all" ? "current" : "all")
   }
 
   function focusSearch() {
@@ -139,7 +231,7 @@ Item {
   }
 
   function syncMods(mask) {
-    var mods = {
+    const mods = {
       super: (mask & Qt.MetaModifier) !== 0,
       alt: (mask & Qt.AltModifier) !== 0,
       ctrl: (mask & Qt.ControlModifier) !== 0,
@@ -155,17 +247,12 @@ Item {
   }
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "omni.cheat-sheet"
-  readonly property string doctorMark: "<<<OMNI_DOCTOR>>>"
-  readonly property string statusMark: "<<<OMNI_STATUS>>>"
-  readonly property string sheetMark: "<<<OMNI_SHEET>>>"
+  readonly property string reqMark: "<<<OMNI_REQ>>>"
+  readonly property string bundleMark: "<<<OMNI_BUNDLE>>>"
   readonly property string rcMark: "<<<OMNI_RC>>>"
 
   // ------------------------------------------------------------ theming
-  // 复用 [menu] 表面令牌（与 omarchy.emojis 完全一致）：任何为 Omarchy 菜单配色的
-  // 主题会同时给 HUD 配色。
-  // Solid card: no reliance on Hyprland blur behind a translucent surface.
-  readonly property color _menuBg: Commons.Color.menu.background
-  property color background: Qt.rgba(_menuBg.r, _menuBg.g, _menuBg.b, 1)
+  property color background: Commons.Color.menu.background
   property color foreground: Commons.Color.menu.text
   property color border: Commons.Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
@@ -173,57 +260,56 @@ Item {
   property color accent: Commons.Color.menu.selectedText
   readonly property string fontFamily: Style.font.menuFamily
 
+  readonly property color gridLine: Util.alpha(root.foreground, 0.14)
+  readonly property color gridLineSoft: Util.alpha(root.foreground, 0.08)
+  readonly property color tableHeaderBg: Util.alpha(root.foreground, 0.05)
+  readonly property color groupRowBg: Util.alpha(root.foreground, 0.035)
+  readonly property color activeColTint: Util.alpha(root.accent, 0.045)
+  readonly property color zebraRowBg: Util.alpha(root.foreground, 0.018)
+
   readonly property int cornerRadius: Style.cornerRadius
-  readonly property int titleHeight: Math.max(Style.space(38), Style.font.heading + Style.space(18))
-  readonly property int blockGap: Style.space(12)
+  readonly property int titleHeight: Math.max(Style.space(36), Style.font.heading + Style.space(14))
+  readonly property int filterBarHeight: Math.max(Style.space(26), Style.font.body + Style.space(10))
+  readonly property int tableHeaderHeight: Math.max(Style.space(32), Style.font.body + Style.space(14))
+  readonly property int blockGap: Style.space(10)
   readonly property int footerHeight: Style.space(20)
-  readonly property int rowHeight: Math.max(Style.space(26), Style.font.body + Style.space(12))
-  readonly property int groupHeaderHeight: Style.space(30)
-  readonly property int groupGap: Style.space(14)
-  readonly property int placeholderHeight: Style.space(104)
+  readonly property int minRowHeight: Math.max(Style.space(32), Style.font.body + Style.space(16))
+  readonly property int groupHeaderHeight: Math.max(Style.space(26), Style.font.body + Style.space(10))
+  readonly property int placeholderHeight: Style.space(112)
   readonly property int contentMargin: Style.spacing.panelPadding
+  readonly property bool showFilterBar: root.hasAnyRows
 
-  // 卡片尺寸只由屏幕几何决定，不随分组数量变化，切模式时不会出现宽度跳动。
-  readonly property int maxCardHeight: panel.height - Style.space(64)
-  readonly property int cardWidth: Math.min(panel.width - Style.space(64),
-    Math.max(Style.space(520), Math.min(Style.space(780), Math.round(panel.width * 0.5))))
+  readonly property int maxCardHeight: panel.height - Style.space(56)
+  readonly property int cardWidth: Math.min(panel.width - Style.space(48),
+    Math.max(Style.space(720), Math.min(Style.space(1060), Math.round(panel.width * 0.72))))
+  readonly property int innerWidth: root.cardWidth - card.contentLeftInset - card.contentRightInset
+  // Exact inner content width inside tableHeader & tableFrame (excluding 1px left + 1px right border)
+  readonly property int tableInnerWidth: Math.max(Style.space(400), root.innerWidth - 2)
 
-  // 分类胶囊条仅在存在可过滤分类时贡献高度；Flow 按可用宽度决定行数，无循环依赖。
-  readonly property bool categoryBarShown: root.categories.length > 1
-  readonly property int categoryBarHeight: categoryBarShown ? pillFlow.implicitHeight : 0
-  readonly property int categoryBarGap: categoryBarShown ? blockGap : 0
-  // 接管信息读不到（source none / 出错）时，列表上方一行灰色提示
-  readonly property bool takeoverNoteShown: root.filterCategory === "all" && root.errorKind === ""
-    && !root.loading && root.rawRows.length > 0
-    && (root.takeover.status === "none" || root.takeover.status === "error" || root.takeover.status === "unknown")
-  readonly property int takeoverNoteHeight: takeoverNoteShown ? Style.font.body + Style.space(8) : 0
+  // 4-column widths (Shortcut | Windows 11 | macOS | Omarchy) summing to tableInnerWidth
+  readonly property int colActionWidth: Math.round(root.tableInnerWidth * 0.25)
+  readonly property int colWinWidth: Math.round(root.tableInnerWidth * 0.25)
+  readonly property int colMacWidth: Math.round(root.tableInnerWidth * 0.25)
+  readonly property int colOmaWidth: root.tableInnerWidth - root.colActionWidth - root.colWinWidth - root.colMacWidth
+
+  // 2-column focused widths (Shortcut | Active Mode) summing to tableInnerWidth
+  readonly property int colFocusActionWidth: Math.round(root.tableInnerWidth * 0.56)
+  readonly property int colFocusKeyWidth: root.tableInnerWidth - root.colFocusActionWidth
+
   readonly property int chromeHeight: card.contentTopInset + card.contentBottomInset
-    + titleHeight + blockGap * 3 + footerHeight + 1 + categoryBarHeight + categoryBarGap + takeoverNoteHeight
-  readonly property int bodyContentHeight: root.groups.length > 0
-    ? SheetData.contentHeight(root.groups, root.rowHeight, root.groupHeaderHeight, root.groupGap)
+    + root.titleHeight
+    + (root.showFilterBar ? root.blockGap + root.filterBarHeight : 0)
+    + root.blockGap
+    + (root.groups.length > 0 ? root.tableHeaderHeight - 1 : 0)
+    + root.blockGap
+    + root.footerHeight
+  readonly property int bodyViewportHeight: root.groups.length > 0
+    ? Math.min(Math.max(Style.space(120), tableColumn.implicitHeight + 2),
+        Math.max(Style.space(120), root.maxCardHeight - root.chromeHeight))
     : root.placeholderHeight
-  readonly property int bodyViewportHeight: Math.min(root.bodyContentHeight,
-    Math.max(Style.space(60), root.maxCardHeight - root.chromeHeight))
   readonly property int cardHeight: root.chromeHeight + root.bodyViewportHeight
-  readonly property int keyColumnWidth: Math.max(Style.space(120), Math.round(root.cardWidth * 0.28))
-  readonly property int nameColumnWidth: Math.max(Style.space(120), Math.round(root.cardWidth * 0.26))
 
-  readonly property string displayMode: root.requestedMode || String(root.engineState.mode || "omarchy")
-  readonly property string displayModeName: !root.requestedMode && root.stateKnown && root.engineState.name
-    ? String(root.engineState.name) : root.displayMode
-  readonly property string engineStatusLabel: !root.stateKnown ? "Engine 状态未知"
-    : String(root.engineState.status || "") === "active" ? "Engine 运行中 · 覆盖生效"
-    : String(root.engineState.status || "") === "native" ? "Engine 运行中 · 原生模式"
-    : "Engine 未运行"
-  // 按应用自动切换：当前应用命中的规则（来自运行目录下的 app_rule.json）
-  property var appRule: null
-  readonly property string appRuleLabel: root.appRule && root.appRule.rule
-    ? ("应用规则 · " + String(root.appRule.window_class) + " → " + String(root.appRule.rule.mode)) : ""
-  readonly property string engineStatusText: root.appRuleLabel !== ""
-    ? (root.engineStatusLabel + " · " + root.appRuleLabel) : root.engineStatusLabel
-
-  // 首次登录：Shell 加载插件几秒后问 Engine 要一次「是否显示上手指南」。
-  // claim 用 O_EXCL 创建 onboarding.json，只有第一次返回 show:true，以后不再弹出。
+  // 首次登录引导检测
   Timer {
     id: onboardingTimer
     interval: 4000
@@ -234,15 +320,14 @@ Item {
 
   Process {
     id: onboardingProc
-    command: ["bash", "-c",
-      "CLI=$(command -v omni-profile 2>/dev/null || echo \"$HOME/.local/bin/omni-profile\"); " +
-      "[ -x \"$CLI\" ] && \"$CLI\" onboarding claim --json 2>/dev/null || echo '{}'"]
+    command: ["env", "PATH=" + root.cliPathEnv, "omni-profile", "onboarding", "claim", "--json"]
     stdout: StdioCollector {
       id: onboardingOut
       waitForEnd: true
     }
     onExited: function(exitCode) {
-      var r = ({})
+      if (exitCode !== 0) return
+      let r = ({})
       try { r = JSON.parse(onboardingOut.text || "{}") } catch (e) { r = ({}) }
       if (r.show !== true) return
       if (root.shell && typeof root.shell.summon === "function") root.shell.summon(root.pluginId, '{"guide":true}')
@@ -259,68 +344,103 @@ Item {
     onFileChanged: reload()
   }
 
-  // 上手指南第 2 步的三个固定快捷键：取自 cheatsheet 输出里 fixed 的行
-  // （Engine 单一事实源）。只用 fixed_key（固定组合键本身），不用合并后的
-  // r.key ——后者会把模式专属别名（mac 的 Super+,）也包装成固定入口。
   readonly property var fixedRows: {
-    var out = []
-    for (var i = 0; i < root.rawRows.length; i++) {
-      var r = root.rawRows[i]
+    const src = root.omaRows.length > 0 ? root.omaRows : root.winRows
+    const out = []
+    for (let i = 0; i < src.length; i++) {
+      const r = src[i]
       if (r && r.fixed === true) out.push({ combo: Takeovers.prettyCombo(r.fixed_key), name: String(r.name || "") })
     }
     return out
   }
 
   function fixedCombo(action) {
-    for (var i = 0; i < root.rawRows.length; i++) {
-      var r = root.rawRows[i]
+    const src = root.omaRows.length > 0 ? root.omaRows : root.winRows
+    for (let i = 0; i < src.length; i++) {
+      const r = src[i]
       if (r && r.fixed === true && r.action === action) return Takeovers.prettyCombo(r.fixed_key)
     }
     return ""
   }
 
+  Process {
+    id: guideSwitchProc
+    onExited: function(exitCode) {
+      root.switchingMode = ""
+      if (exitCode === 0) {
+        root.guideError = ""
+        root.refresh()
+      } else {
+        root.guideError = root.currentLang === "en"
+          ? ("Switch failed (exit " + exitCode + "), please retry or run omni-profile doctor.")
+          : ("切换失败（退出码 " + exitCode + "），请重试或运行 omni-profile doctor 诊断。")
+      }
+    }
+  }
+
+  function selectGuideMode(modeId) {
+    const id = String(modeId || "").toLowerCase().trim()
+    if (id !== "windows" && id !== "mac" && id !== "omarchy") return
+    if (guideSwitchProc.running) return
+    root.guideError = ""
+    root.switchingMode = id
+    guideSwitchProc.command = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "switch", id]
+    guideSwitchProc.running = true
+  }
+
   function openSettings() {
     root.guideShown = false
     root.dismiss()
-    if (root.shell && typeof root.shell.summon === "function") root.shell.summon("omni.settings", "{}")
-    else Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omni.settings", "{}"])
+    Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omni.settings", "{}"])
   }
 
   readonly property var guideSteps: [
-    { title: "选模式", body: "打开设置" + (root.fixedCombo("omni_settings") ? "（" + root.fixedCombo("omni_settings") + "）" : "")
-        + "，选一个和你习惯一样的模式：Windows、macOS 或 Omarchy 原生。也可以在 Omarchy 菜单 Setup → 快捷键模式 里切换。" },
-    { title: "记住三个固定快捷键", body: "下面三个键在所有模式里都一样：" },
-    { title: "按应用自动切换", body: "每个模式自带平铺或浮动；在设置里添加应用规则，切到某个应用时自动换模式。" }
+    {
+      title: root.currentLang === "en" ? "Which shortcuts feel natural?" : "你更习惯哪套快捷键？",
+      body: root.currentLang === "en"
+        ? "Pick a profile below to apply immediately. You can switch or restore Native anytime from the top-bar right-click menu:"
+        : "直接在下面选一套模式立即生效，之后随时可在顶栏右键菜单里切换或还原原生："
+    },
+    { title: root.t("记住三个固定快捷键"), body: root.t("下面三个键在所有模式里都一样：") },
+    {
+      title: root.t("与 Omarchy 原生协同"),
+      body: root.currentLang === "en"
+        ? "Super+Space opens Omarchy Menu; Super+L cycles workspace layout (in macOS mode, focuses browser address bar and cycles layout in other apps); Super+M minimizes to Dock. Add app rules in Settings to auto-switch by active window."
+        : "Super+Space 打开 Omarchy 菜单，Super+L 切换工作区布局（macOS 模式下在浏览器聚焦地址栏、其他应用切布局），Super+M 最小化到 Dock；在设置里添加应用规则可按当前窗口自动换模式。"
+    }
   ]
 
   // -------------------------------------------------------- data plumbing
 
   function open(payloadJson) {
-    var payload = ({})
+    let payload = ({})
     try { payload = JSON.parse(payloadJson || "{}") } catch (e) { payload = ({}) }
 
-    // 预览其它 Profile：{"mode":"windows"}。只接受裸 id，避免把额外参数
-    // 塞进 CLI。
-    var mode = typeof payload.mode === "string" ? payload.mode.trim().toLowerCase() : ""
-    root.requestedMode = /^[a-z0-9][a-z0-9_-]*$/.test(mode) ? mode : ""
     root.guideShown = payload.guide === true
-
+    root.guideError = ""
+    root.viewMode = payload.view === "all" ? "all" : "current"
+    root.selectedCategory = "all"
     root.filterText = ""
-    root.filterCategory = "all"
-    root.categories = []
+    root.takeoverExpanded = false
+    root.hoveredItem = null
     root.clearMods()
     if (searchInput) searchInput.text = ""
     root.opened = true
+    langFile.reload()
     root.refresh()
     root.focusContent()
   }
 
   function close() {
     root.opened = false
+    root.hoveredItem = null
+    root.clearMods()
   }
 
   function dismiss() {
     root.opened = false
+    root.hoveredItem = null
+    root.clearMods()
     if (root.shell && typeof root.shell.hide === "function") root.shell.hide(root.pluginId)
   }
 
@@ -329,9 +449,6 @@ Item {
     else root.open("{}")
   }
 
-  // The surface is created lazily on the first summon, so requesting focus
-  // inside open() can land before the window is mapped. Retry until the key
-  // catcher actually owns focus, otherwise Esc/r would be dead.
   function focusContent() {
     keyCatcher.forceActiveFocus()
     if (!keyCatcher.activeFocus) {
@@ -341,113 +458,112 @@ Item {
   }
 
   function refresh() {
+    root.fetchSeq += 1
+    const seqStr = String(root.fetchSeq)
     root.errorKind = ""
     root.errorMessage = ""
     root.errorCommand = ""
     root.loading = true
+    dataProc.running = false
     dataProc.command = [
+      "env", "PATH=" + root.cliPathEnv,
       "bash", "-c",
-      "CLI=$(command -v omni-profile 2>/dev/null || echo \"$HOME/.local/bin/omni-profile\"); " +
-      "if [ ! -x \"$CLI\" ]; then echo NO_CLI; exit 0; fi; " +
-      "echo '<<<OMNI_STATUS>>>'; \"$CLI\" status --json 2>/dev/null || echo '{}'; " +
-      "echo '<<<OMNI_SHEET>>>'; if [ -n \"$0\" ]; then \"$CLI\" cheatsheet \"$0\" --json 2>/dev/null || echo '[]'; else \"$CLI\" cheatsheet --json 2>/dev/null || echo '[]'; fi; " +
-      "echo \"<<<OMNI_RC>>>$?\"; " +
-      "echo '<<<OMNI_DOCTOR>>>'; \"$CLI\" doctor --json 2>/dev/null; exit 0",
-      root.requestedMode
+      "echo \"<<<OMNI_REQ>>>$0\"; " +
+      "if ! command -v omni-profile >/dev/null 2>&1; then echo NO_CLI; exit 0; fi; " +
+      "bundle=$(omni-profile cheatsheet --bundle --json 2>/dev/null); brc=$?; " +
+      "echo '<<<OMNI_BUNDLE>>>'; printf '%s\\n' \"$bundle\"; " +
+      "echo \"<<<OMNI_RC>>>$brc\"; exit 0",
+      seqStr
     ]
     dataProc.running = true
-  }
-
-  function commandFor(mode) {
-    return mode ? "omni-profile cheatsheet " + mode + " --json" : "omni-profile cheatsheet --json"
   }
 
   function failWith(kind, command, message) {
     root.errorKind = kind
     root.errorCommand = command
     root.errorMessage = message
+    root.winRows = []
+    root.macRows = []
+    root.omaRows = []
+    root.categories = []
     root.groups = []
     root.bindingCount = 0
+    root.hoveredItem = null
   }
 
   function applyFetch(exitCode, raw) {
-    root.loading = false
-    var text = String(raw || "")
-
-    // Sentinel beats exit code: the helper can only exit non-zero for the CLI
-    // itself, and `bash fetch.sh` exiting 127 would otherwise read as "CLI
-    // broken" instead of "CLI missing".
-    if (text.indexOf("NO_CLI") !== -1) {
-      root.stateKnown = false
-      root.failWith("no-cli", "omni-profile status",
-        "请先安装 OmniPal（项目内执行 ./scripts/install.sh），再启用本插件。")
-      return
-    }
-
-    var statusJson = ""
-    var sheetJson = ""
-    var sheetRc = -1
-    var doctorJson = ""
-    var section = ""
-    var lines = text.split("\n")
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i]
-      if (line === root.statusMark) { section = "status"; continue }
-      if (line === root.sheetMark) { section = "sheet"; continue }
-      if (line === root.doctorMark) { section = "doctor"; continue }
+    const text = String(raw || "")
+    let reqSeq = -1
+    let hasBundle = false
+    let bundleJson = ""
+    let sheetRc = -1
+    let inBundle = false
+    const lines = text.split("\n")
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (line.indexOf(root.reqMark) === 0) {
+        reqSeq = parseInt(line.slice(root.reqMark.length), 10)
+        continue
+      }
+      if (line === root.bundleMark) { hasBundle = true; inBundle = true; continue }
       if (line.indexOf(root.rcMark) === 0) {
+        inBundle = false
         sheetRc = parseInt(line.slice(root.rcMark.length), 10)
         continue
       }
-      if (section === "status") statusJson += line
-      else if (section === "sheet") sheetJson += line
-      else if (section === "doctor") doctorJson += line + "\n"
+      if (inBundle) bundleJson += line + "\n"
     }
 
-    // Status is best-effort: the list still renders without it, the header just
-    // stops claiming to know the Engine state.
-    var state = null
-    try { state = statusJson.trim() ? JSON.parse(statusJson) : null } catch (e) { state = null }
-    if (state && typeof state === "object" && !Array.isArray(state)) {
-      root.engineState = state
+    if (reqSeq !== root.fetchSeq) return
+    root.loading = false
+
+    if (/^NO_CLI$/m.test(text.trim())) {
+      root.stateKnown = false
+      root.failWith("no-cli", "omni-profile status",
+        root.t("请先安装 OmniPal（项目内执行 ./scripts/install.sh），再启用本插件。"))
+      return
+    }
+
+    if (exitCode !== 0 || sheetRc !== 0 || !hasBundle) {
+      root.failWith("cli-failed", "omni-profile cheatsheet --bundle --json",
+        root.currentLang === "en"
+          ? ("Failed to read shortcuts (exit code " + (exitCode || sheetRc) + "). Verify Engine and profiles/*.json.")
+          : ("读取快捷键失败（退出码 " + (exitCode || sheetRc) + "）。请确认 Engine 与模式文件（profiles/*.json）完好。"))
+      return
+    }
+
+    let bundle = null
+    try { bundle = JSON.parse(bundleJson) } catch (e) { bundle = null }
+    if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)
+        || !bundle.modes || typeof bundle.modes !== "object") {
+      root.failWith("bad-json", "omni-profile cheatsheet --bundle --json",
+        root.currentLang === "en"
+          ? "cheatsheet bundle output is invalid JSON; ensure omni-profile and plugins match versions."
+          : "cheatsheet 聚合输出格式无效。omni-profile 与插件需要同版本。")
+      return
+    }
+    if (bundle.status && typeof bundle.status === "object" && !Array.isArray(bundle.status)) {
+      root.engineState = bundle.status
       root.stateKnown = true
     } else {
       root.engineState = ({})
       root.stateKnown = false
     }
-
-    if (exitCode !== 0) {
-      root.failWith("cli-failed", root.commandFor(root.requestedMode),
-        "数据读取执行失败（退出码 " + exitCode + "）。")
+    const w = Array.isArray(bundle.modes.windows) ? bundle.modes.windows : null
+    const m = Array.isArray(bundle.modes.mac) ? bundle.modes.mac : null
+    const o = Array.isArray(bundle.modes.omarchy) ? bundle.modes.omarchy : null
+    if (!w && !m && !o) {
+      root.failWith("bad-json", "omni-profile cheatsheet --bundle --json",
+        root.currentLang === "en"
+          ? "cheatsheet bundle contains no mode arrays; ensure omni-profile and plugins match versions."
+          : "cheatsheet 聚合输出缺少模式键位数组。omni-profile 与插件需要同版本。")
       return
     }
-    // omni-profile 用退出码 2 表示“没有这个 Profile”。
-    if (sheetRc === 2) {
-      root.failWith("mode-missing", root.commandFor(root.requestedMode),
-        "没有名为 " + (root.requestedMode || root.displayMode) + " 的模式定义。profiles/ 目录里有什么，这里就能显示什么。")
-      return
-    }
-    if (sheetRc !== 0) {
-      root.failWith("cli-failed", root.commandFor(root.requestedMode),
-        "读取快捷键失败（退出码 " + sheetRc + "）。请确认 Engine 与模式文件（profiles/*.json）完好。")
-      return
-    }
-    if (!sheetJson.trim()) {
-      root.failWith("bad-json", root.commandFor(root.requestedMode),
-        "cheatsheet 没有输出任何内容。omni-profile 与插件需要同版本。")
-      return
-    }
-
-    var rows = null
-    try { rows = JSON.parse(sheetJson) } catch (e) { rows = null }
-    if (!Array.isArray(rows)) {
-      root.failWith("bad-json", root.commandFor(root.requestedMode),
-        "cheatsheet 的输出不是 JSON 数组。omni-profile 与插件需要同版本。")
-      return
-    }
-
-    root.rawRows = rows
-    root.doctorData = Takeovers.parseDoctor(doctorJson)
+    root.winRows = w || []
+    root.macRows = m || []
+    root.omaRows = o || []
+    root.platformPref = (bundle.platform && typeof bundle.platform === "object" && !Array.isArray(bundle.platform)) ? bundle.platform : ({})
+    root.doctorData = Takeovers.parseDoctor(bundle.doctor || null)
     root.applyFilter()
     root.errorKind = ""
     root.errorCommand = ""
@@ -480,8 +596,6 @@ Item {
     }
   }
 
-  // Native fullscreen overlay surface (focused monitor, scale-safe reveal, Overlay layer,
-  // exclusive keyboard focus) — same as omarchy.emojis / omarchy.clipboard.
   OverlayWindow {
     id: panel
     shown: root.opened
@@ -492,7 +606,6 @@ Item {
       color: root.scrim
     }
 
-    // 点击遮罩任意位置关闭。
     MouseArea {
       anchors.fill: parent
       onClicked: root.dismiss()
@@ -508,7 +621,6 @@ Item {
       borderSpec: root.borderSpec
       padding: root.contentMargin
 
-      // 卡片内的点击被吞掉，避免误触遮罩关闭。
       MouseArea { anchors.fill: parent; onClicked: {} }
 
       Item {
@@ -519,8 +631,8 @@ Item {
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           root.syncMods(event.modifiers)
-          var scrollFloor = 0
-          var scrollCeil = Math.max(0, body.contentHeight - body.height)
+          const scrollFloor = 0
+          const scrollCeil = Math.max(0, body.contentHeight - body.height)
           if (event.key === Qt.Key_Escape) {
             if (root.guideShown) root.guideShown = false
             else root.dismiss()
@@ -531,11 +643,15 @@ Item {
           } else if (root.guideShown && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
             root.guideShown = false
             event.accepted = true
-          } else if (event.key === Qt.Key_Tab) {
-            root.cycleCategory((event.modifiers & Qt.ShiftModifier) !== 0 ? -1 : 1)
+          } else if (!root.guideShown && event.key === Qt.Key_T) {
+            if (root.takeoverRows.length > 0) root.takeoverExpanded = !root.takeoverExpanded
             event.accepted = true
-          } else if (event.key === Qt.Key_Backtab) {
-            root.cycleCategory(-1)
+          } else if (!root.guideShown && event.key === Qt.Key_V) {
+            if (root.hasAnyRows) root.toggleViewMode()
+            event.accepted = true
+          } else if (!root.guideShown && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+            const backward = event.key === Qt.Key_Backtab || (event.modifiers & Qt.ShiftModifier) !== 0
+            root.cycleCategory(backward ? -1 : 1)
             event.accepted = true
           } else if (event.key === Qt.Key_Slash) {
             root.focusSearch()
@@ -544,10 +660,10 @@ Item {
             root.refresh()
             event.accepted = true
           } else if (event.key === Qt.Key_Up) {
-            body.contentY = Math.max(scrollFloor, body.contentY - root.rowHeight)
+            body.contentY = Math.max(scrollFloor, body.contentY - root.minRowHeight)
             event.accepted = true
           } else if (event.key === Qt.Key_Down) {
-            body.contentY = Math.min(scrollCeil, body.contentY + root.rowHeight)
+            body.contentY = Math.min(scrollCeil, body.contentY + root.minRowHeight)
             event.accepted = true
           } else if (event.key === Qt.Key_PageUp) {
             body.contentY = Math.max(scrollFloor, body.contentY - body.height)
@@ -579,73 +695,82 @@ Item {
         anchors.rightMargin: card.contentRightInset
         height: root.titleHeight
 
-        // ---- 顶部 Profile 快速预览胶囊组：点击即切换查看对应模式速查 ----
-        Row {
-          id: previewPills
+        Item {
+          id: headerLeft
           anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(6)
+          anchors.right: searchInput.left
+          anchors.rightMargin: Style.space(12)
+          anchors.top: parent.top
+          anchors.bottom: parent.bottom
 
-          Repeater {
-            model: root.previewModes
+          Text {
+            id: titleText
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: root.t("快捷键对照表")
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading
+            font.weight: Font.Medium
+          }
 
-            // Native ButtonGroup-style chip: bordered Button, selected = previewed mode.
-            delegate: Button {
-              id: previewPill
-              required property var modelData
-              readonly property bool engineActive: root.stateKnown
-                && String(root.engineState.mode || "") === modelData.id
+          BorderSurface {
+            id: statusPill
+            readonly property int availWidth: Math.max(0, headerLeft.width - titleText.implicitWidth - Style.space(12))
+            readonly property int desiredWidth: statusDot.width + Style.space(6) + statusLabel.implicitWidth + Style.space(16)
+            visible: availWidth >= Style.space(64)
+            anchors.left: titleText.right
+            anchors.leftMargin: Style.space(12)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(desiredWidth, availWidth)
+            height: Math.max(Style.space(22), Style.font.body + Style.space(8))
+            radius: Style.cornerRadius
+            color: root.stateKnown && String(root.engineState.status || "") === "active"
+              ? Util.alpha(root.accent, 0.12)
+              : Style.normalFillFor(root.foreground, root.accent)
+            borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
 
-              iconText: Icons.mode(modelData.id)
-              text: modelData.label
-              bordered: true
-              active: engineActive
-              selected: root.displayMode === modelData.id
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.body
-              tooltipText: engineActive ? "Engine 当前生效模式" : ""
-              onClicked: root.previewMode(previewPill.modelData.id)
+            Rectangle {
+              id: statusDot
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(6)
+              height: Style.space(6)
+              radius: width / 2
+              color: root.stateKnown && String(root.engineState.status || "") !== "stopped"
+                ? root.accent : Commons.Color.muted
+            }
+
+            Text {
+              id: statusLabel
+              anchors.left: statusDot.right
+              anchors.leftMargin: Style.space(6)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: root.engineStatusText
+              color: root.foreground
+              opacity: 0.85
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              elide: Text.ElideRight
             }
           }
         }
 
-        Column {
-          id: titleColumn
-          visible: root.cardWidth >= Style.space(620)
-          anchors.left: previewPills.right
-          anchors.leftMargin: Style.space(12)
-          anchors.verticalCenter: parent.verticalCenter
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.t("快捷键速查表")
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.engineStatusText + " · 共 " + root.bindingCount + " 项"
-            color: root.foreground
-            opacity: 0.5
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-          }
-        }
-
-        // Native qs.Ui TextField (control fill/border state tokens, theme selection tint).
         TextField {
           id: searchInput
-          anchors.right: parent.right
+          anchors.right: guideBtn.left
+          anchors.rightMargin: Style.space(8)
           anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(180)
+          width: Style.space(220)
           foreground: root.foreground
           accent: root.accent
           font.family: root.fontFamily
-          placeholderText: root.t("搜索 · /")
+          placeholderText: root.t("搜索功能或按键 · /")
           selectByMouse: true
           Keys.onEscapePressed: function(event) {
             if (searchInput.text !== "") searchInput.text = ""
@@ -658,233 +783,887 @@ Item {
             body.contentY = 0
           }
         }
+
+        Button {
+          id: guideBtn
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          iconText: Icons.glyph.guide
+          text: "G"
+          bordered: true
+          selected: root.guideShown
+          foreground: root.foreground
+          accent: root.accent
+          fontFamily: root.fontFamily
+          fontSize: Style.font.body
+          tooltipText: root.t("上手指南")
+          onClicked: root.guideShown = !root.guideShown
+        }
       }
 
-      PanelSeparator {
-        id: headerRule
+      // ----------------------------- category quick-filter & view toggle
+      Item {
+        id: filterBar
+        visible: root.showFilterBar
         anchors.top: header.bottom
         anchors.topMargin: root.blockGap
         anchors.left: parent.left
         anchors.leftMargin: card.contentLeftInset
         anchors.right: parent.right
         anchors.rightMargin: card.contentRightInset
-        foreground: root.foreground
-      }
+        height: root.filterBarHeight
 
-      // ---- 分类筛选胶囊条（带数量徽章，Tab / Shift+Tab 键盘循环） ----
-      Item {
-        id: categoryBar
-        anchors.top: headerRule.bottom
-        anchors.topMargin: root.blockGap
-        anchors.left: parent.left
-        anchors.leftMargin: card.contentLeftInset
-        anchors.right: parent.right
-        anchors.rightMargin: card.contentRightInset
-        height: root.categoryBarShown ? pillFlow.implicitHeight : 0
-
-        Flow {
-          id: pillFlow
+        Flickable {
+          id: catFlick
           anchors.left: parent.left
+          anchors.right: root.canFocusCurrentMode ? viewToggleRow.left : parent.right
+          anchors.rightMargin: root.canFocusCurrentMode ? Style.space(10) : 0
+          anchors.top: parent.top
+          anchors.bottom: parent.bottom
+          contentWidth: catRow.implicitWidth
+          contentHeight: height
+          flickableDirection: Flickable.HorizontalFlick
+          boundsBehavior: Flickable.StopAtBounds
+          clip: true
+          interactive: contentWidth > width
+
+          Row {
+            id: catRow
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+
+            Repeater {
+              id: catRepeater
+              model: root.categories
+
+              delegate: BorderSurface {
+                id: catPill
+                required property var modelData
+                readonly property string catId: String(catPill.modelData.id || "all")
+                readonly property bool active: root.selectedCategory === catId
+
+                width: catPillText.implicitWidth + Style.space(16)
+                height: root.filterBarHeight
+                radius: Style.cornerRadius
+                color: catPill.active
+                  ? Util.alpha(root.accent, 0.16)
+                  : (catMouse.containsMouse ? Util.alpha(root.foreground, 0.06) : Style.normalFillFor(root.foreground, root.accent))
+                borderSpec: catPill.active
+                  ? Border.controlSpec("selected", root.foreground, root.accent)
+                  : Border.controlSpec("normal", root.foreground, root.accent)
+
+                Text {
+                  id: catPillText
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: String(catPill.modelData.label || "") + " " + String(catPill.modelData.count || 0)
+                  color: catPill.active ? root.accent : root.foreground
+                  opacity: catPill.active ? 1.0 : 0.78
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.weight: catPill.active ? Font.Medium : Font.Normal
+                }
+
+                MouseArea {
+                  id: catMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.selectCategory(catPill.catId)
+                }
+              }
+            }
+          }
+        }
+
+        Row {
+          id: viewToggleRow
+          visible: root.canFocusCurrentMode
           anchors.right: parent.right
-          spacing: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(4)
 
-          Repeater {
-            model: root.categories
+          BorderSurface {
+            id: allModesPill
+            readonly property bool active: !root.isSingleModeView
+            width: allModesText.implicitWidth + Style.space(14)
+            height: root.filterBarHeight
+            radius: Style.cornerRadius
+            color: allModesPill.active
+              ? Util.alpha(root.accent, 0.16)
+              : (allModesMouse.containsMouse ? Util.alpha(root.foreground, 0.06) : Style.normalFillFor(root.foreground, root.accent))
+            borderSpec: allModesPill.active
+              ? Border.controlSpec("selected", root.foreground, root.accent)
+              : Border.controlSpec("normal", root.foreground, root.accent)
 
-            delegate: Button {
-              id: catPill
-              required property var modelData
+            Text {
+              id: allModesText
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.t("全部模式")
+              color: allModesPill.active ? root.accent : root.foreground
+              opacity: allModesPill.active ? 1.0 : 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.weight: allModesPill.active ? Font.Medium : Font.Normal
+            }
 
-              text: modelData.label + "  " + modelData.count
-              bordered: true
-              selected: root.filterCategory === modelData.id
-              foreground: root.foreground
-              accent: root.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.body
-              verticalPadding: Style.spacing.xs
-              onClicked: root.selectCategory(catPill.modelData.id)
+            MouseArea {
+              id: allModesMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.setViewMode("all")
+            }
+          }
+
+          BorderSurface {
+            id: curModePill
+            readonly property bool active: root.isSingleModeView
+            width: curModeText.implicitWidth + Style.space(14)
+            height: root.filterBarHeight
+            radius: Style.cornerRadius
+            color: curModePill.active
+              ? Util.alpha(root.accent, 0.16)
+              : (curModeMouse.containsMouse ? Util.alpha(root.foreground, 0.06) : Style.normalFillFor(root.foreground, root.accent))
+            borderSpec: curModePill.active
+              ? Border.controlSpec("selected", root.foreground, root.accent)
+              : Border.controlSpec("normal", root.foreground, root.accent)
+
+            Text {
+              id: curModeText
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: Icons.mode(root.activeMode) + " " + root.t("仅当前模式")
+              color: curModePill.active ? root.accent : root.foreground
+              opacity: curModePill.active ? 1.0 : 0.72
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.weight: curModePill.active ? Font.Medium : Font.Normal
+            }
+
+            MouseArea {
+              id: curModeMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.setViewMode("current")
             }
           }
         }
       }
 
-      Text {
-        id: takeoverNote
-        anchors.top: categoryBar.bottom
-        anchors.topMargin: 0
-        anchors.left: parent.left
-        anchors.leftMargin: card.contentLeftInset
-        anchors.right: parent.right
-        anchors.rightMargin: card.contentRightInset
-        height: root.takeoverNoteHeight
-        visible: root.takeoverNoteShown
-        textFormat: Text.PlainText
-        text: root.takeover.hint
-        color: Commons.Color.muted
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        elide: Text.ElideRight
-        verticalAlignment: Text.AlignVCenter
-      }
-
-      // ------------------------------------------------------------- body
-      Flickable {
-        id: body
-        anchors.top: takeoverNote.bottom
+      // -------------------------------------------- sticky column header
+      Rectangle {
+        id: tableHeader
+        anchors.top: root.showFilterBar ? filterBar.bottom : header.bottom
         anchors.topMargin: root.blockGap
         anchors.left: parent.left
         anchors.leftMargin: card.contentLeftInset
         anchors.right: parent.right
         anchors.rightMargin: card.contentRightInset
-        height: root.bodyViewportHeight
-        contentWidth: width
-        contentHeight: root.bodyContentHeight
-        boundsBehavior: Flickable.StopAtBounds
-        clip: true
+        height: root.tableHeaderHeight
+        color: root.tableHeaderBg
+        border.color: root.gridLine
+        border.width: 1
         visible: root.groups.length > 0
-        interactive: contentHeight > height
 
-        Column {
-          width: body.width
-          spacing: root.groupGap
+        // 4-column header (All Modes) — inset by 1px horizontally to align pixel-for-pixel with body
+        Row {
+          visible: !root.isSingleModeView
+          anchors.fill: parent
+          anchors.leftMargin: 1
+          anchors.rightMargin: 1
 
-          Repeater {
-            model: root.groups
+          // Col 1: 快捷键 / Shortcut
+          Item {
+            width: root.colActionWidth
+            height: parent.height
+            Text {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: root.t("快捷键")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.weight: Font.Medium
+            }
+            Rectangle {
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: 1
+              color: root.gridLine
+            }
+          }
 
-            delegate: Item {
-              id: group
-              required property var modelData
-              required property int index
+          // Col 2: Windows 11
+          Item {
+            id: winHeaderCol
+            width: root.colWinWidth
+            height: parent.height
+            readonly property bool isCur: root.activeMode === "windows"
 
-              width: body.width
-              height: root.groupHeaderHeight + group.modelData.items.length * root.rowHeight
-
-              Item {
-                id: groupHeader
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                height: root.groupHeaderHeight
-
-                PanelSectionHeader {
-                  anchors.left: parent.left
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: group.modelData.label + "  ·  " + group.modelData.items.length
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
+            Rectangle {
+              anchors.fill: parent
+              color: winHeaderCol.isCur ? root.activeColTint : "transparent"
+            }
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: Icons.mode("windows") + " " + SheetData.modeDisplayName("windows", root.currentLang)
+                color: winHeaderCol.isCur ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.weight: Font.Medium
               }
+              Text {
+                visible: winHeaderCol.isCur
+                textFormat: Text.PlainText
+                text: "(" + root.t("当前") + ")"
+                color: root.accent
+                opacity: 0.85
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+            Rectangle {
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: 1
+              color: root.gridLine
+            }
+          }
 
-              Column {
-                anchors.top: groupHeader.bottom
-                anchors.left: parent.left
-                anchors.right: parent.right
+          // Col 3: macOS
+          Item {
+            id: macHeaderCol
+            width: root.colMacWidth
+            height: parent.height
+            readonly property bool isCur: root.activeMode === "mac"
 
+            Rectangle {
+              anchors.fill: parent
+              color: macHeaderCol.isCur ? root.activeColTint : "transparent"
+            }
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: Icons.mode("mac") + " " + SheetData.modeDisplayName("mac", root.currentLang)
+                color: macHeaderCol.isCur ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.weight: Font.Medium
+              }
+              Text {
+                visible: macHeaderCol.isCur
+                textFormat: Text.PlainText
+                text: "(" + root.t("当前") + ")"
+                color: root.accent
+                opacity: 0.85
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+            Rectangle {
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: 1
+              color: root.gridLine
+            }
+          }
+
+          // Col 4: Omarchy
+          Item {
+            id: omaHeaderCol
+            width: root.colOmaWidth
+            height: parent.height
+            readonly property bool isCur: root.activeMode === "omarchy"
+
+            Rectangle {
+              anchors.fill: parent
+              color: omaHeaderCol.isCur ? root.activeColTint : "transparent"
+            }
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: Icons.mode("omarchy") + " " + SheetData.modeDisplayName("omarchy", root.currentLang)
+                color: omaHeaderCol.isCur ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.weight: Font.Medium
+              }
+              Text {
+                visible: omaHeaderCol.isCur
+                textFormat: Text.PlainText
+                text: "(" + root.t("当前") + ")"
+                color: root.accent
+                opacity: 0.85
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+          }
+        }
+
+        // 2-column header (Current Mode focused view)
+        Row {
+          visible: root.isSingleModeView
+          anchors.fill: parent
+          anchors.leftMargin: 1
+          anchors.rightMargin: 1
+
+          Item {
+            width: root.colFocusActionWidth
+            height: parent.height
+            Text {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: root.t("快捷键")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.weight: Font.Medium
+            }
+            Rectangle {
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: 1
+              color: root.gridLine
+            }
+          }
+
+          Item {
+            width: root.colFocusKeyWidth
+            height: parent.height
+            Rectangle {
+              anchors.fill: parent
+              color: root.activeColTint
+            }
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(10)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Text {
+                textFormat: Text.PlainText
+                text: Icons.mode(root.activeMode) + " " + root.activeModeDisplayName
+                color: root.accent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.weight: Font.Medium
+              }
+              Text {
+                textFormat: Text.PlainText
+                text: "(" + root.t("当前") + ")"
+                color: root.accent
+                opacity: 0.85
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
+          }
+        }
+      }
+
+      // ------------------------------------------------------------- body
+      Rectangle {
+        id: tableFrame
+        anchors.top: tableHeader.bottom
+        anchors.topMargin: -1
+        anchors.left: parent.left
+        anchors.leftMargin: card.contentLeftInset
+        anchors.right: parent.right
+        anchors.rightMargin: card.contentRightInset
+        height: root.bodyViewportHeight
+        color: "transparent"
+        border.color: root.gridLine
+        border.width: 1
+        visible: root.groups.length > 0
+
+        Flickable {
+          id: body
+          anchors.fill: parent
+          anchors.margins: 1
+          contentWidth: width
+          contentHeight: tableColumn.implicitHeight
+          boundsBehavior: Flickable.StopAtBounds
+          clip: true
+          interactive: contentHeight > height
+
+          Column {
+            id: tableColumn
+            width: body.width
+
+            Repeater {
+              model: root.groups
+
+              delegate: Column {
+                id: groupCol
+                required property var modelData
+                width: tableColumn.width
+
+                // Lightweight group separator row
+                Rectangle {
+                  width: groupCol.width
+                  height: root.groupHeaderHeight
+                  color: root.groupRowBg
+
+                  Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: groupCol.modelData.label + "  ·  " + groupCol.modelData.items.length
+                    color: root.foreground
+                    opacity: 0.65
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    font.weight: Font.Medium
+                  }
+
+                  Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: root.gridLine
+                  }
+                }
+
+                // Data rows
                 Repeater {
-                  model: group.modelData.items
+                  model: groupCol.modelData.items
 
                   delegate: Item {
-                    id: binding
+                    id: rowItem
                     required property var modelData
+                    required property int index
                     readonly property bool rowLive: root.modsActive
-                      && SheetData.isModifierActive(binding.modelData.key, root.liveMods)
+                      && SheetData.isMatrixRowModifierActive(rowItem.modelData, root.liveMods, root.activeMode)
+                    readonly property bool showInlineDesc: root.isSingleModeView
+                      && String(rowItem.modelData.description || "") !== ""
+                      && String(rowItem.modelData.description || "") !== String(rowItem.modelData.name || "")
 
-                    width: group.width
-                    height: root.rowHeight
+                    width: groupCol.width
+                    height: Math.max(root.minRowHeight, Math.max(
+                      root.isSingleModeView ? nameCol.implicitHeight : matrixNameText.implicitHeight,
+                      root.isSingleModeView
+                        ? focusCell.implicitHeight
+                        : Math.max(winCell.implicitHeight, Math.max(macCell.implicitHeight, omaCell.implicitHeight))
+                    ) + Style.space(12))
+                    opacity: (root.modsActive && !rowItem.rowLive) ? 0.42 : 1.0
 
-                    // Row state = Style hover-cursor / selected tokens (same as Button).
-                    BorderSurface {
+                    Rectangle {
                       anchors.fill: parent
-                      radius: root.cornerRadius
-                      // Native menu selection: fg@0.08 fill, accent text, no border.
-                      color: (bindingMouse.containsMouse || binding.rowLive) ? Util.alpha(root.foreground, 0.08) : "transparent"
-                      borderSpec: Border.none()
+                      color: rowItem.rowLive
+                        ? Util.alpha(root.accent, 0.08)
+                        : (rowMouse.containsMouse
+                            ? Util.alpha(root.foreground, 0.06)
+                            : (rowItem.index % 2 === 1 ? root.zebraRowBg : "transparent"))
                     }
 
-                    Flow {
-                      id: keyFlow
-                      anchors.left: parent.left
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: root.keyColumnWidth
-                      spacing: Style.space(4)
+                    // 4-column row (All Modes)
+                    Row {
+                      visible: !root.isSingleModeView
+                      anchors.fill: parent
 
-                      Repeater {
-                        model: SheetData.splitCombo(binding.modelData.key)
+                      // Col 1: Action Name
+                      Item {
+                        width: root.colActionWidth
+                        height: parent.height
 
-                        // Key cap: Omarchy has no keycap widget, so it is a BorderSurface
-                        // painted with the shared control state tokens (normal / selected),
-                        // i.e. it looks exactly like a bordered native Button chip.
-                        delegate: BorderSurface {
-                          id: keyCap
-                          required property var modelData
-                          readonly property bool capLive: root.modsActive
-                            && SheetData.isModifierActive(String(keyCap.modelData), root.liveMods)
+                        Text {
+                          id: matrixNameText
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.leftMargin: Style.space(10)
+                          anchors.rightMargin: Style.space(10)
+                          anchors.verticalCenter: parent.verticalCenter
+                          wrapMode: Text.Wrap
+                          textFormat: root.filterText.trim() !== "" ? Text.StyledText : Text.PlainText
+                          text: root.filterText.trim() !== ""
+                            ? SheetData.highlightMatches(rowItem.modelData.name, root.filterText, String(root.accent))
+                            : rowItem.modelData.name
+                          color: (rowMouse.containsMouse || rowItem.rowLive) ? root.accent : root.foreground
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                        }
 
-                          width: keyLabel.implicitWidth + Style.spacing.controlPaddingX * 2
-                          height: Math.max(Style.space(21), Style.font.body + Style.spacing.controlPaddingY)
-                          radius: Style.cornerRadius
-                          // Square keycap = native bordered Button (1px fg@0.4, fg@0.04 fill, cornerRadius).
-                          color: Style.normalFillFor(root.foreground, root.accent)
-                          borderSpec: Border.controlSpec("normal", root.foreground, root.accent)
+                        Rectangle {
+                          anchors.right: parent.right
+                          anchors.top: parent.top
+                          anchors.bottom: parent.bottom
+                          width: 1
+                          color: root.gridLineSoft
+                        }
+                      }
 
-                          Text {
-                            id: keyLabel
-                            textFormat: Text.PlainText
-                            anchors.centerIn: parent
-                            text: SheetData.formatKeyCap(String(keyCap.modelData), root.displayMode)
-                            color: (keyCap.capLive || binding.rowLive) ? root.accent : root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.body
-                          }
+                      // Col 2: Windows
+                      Item {
+                        width: root.colWinWidth
+                        height: parent.height
+                        KeyCell {
+                          id: winCell
+                          anchors.fill: parent
+                          comboText: rowItem.modelData.winKey
+                          cellMode: "windows"
+                          isActiveCol: root.activeMode === "windows"
+                          rowHighlighted: rowMouse.containsMouse || rowItem.rowLive
+                          modsActive: root.modsActive
+                          liveMods: root.liveMods
+                          accent: root.accent
+                          foreground: root.foreground
+                          activeColTint: root.activeColTint
+                          fontFamily: root.fontFamily
+                        }
+                        Rectangle {
+                          anchors.right: parent.right
+                          anchors.top: parent.top
+                          anchors.bottom: parent.bottom
+                          width: 1
+                          color: root.gridLineSoft
+                        }
+                      }
+
+                      // Col 3: macOS
+                      Item {
+                        width: root.colMacWidth
+                        height: parent.height
+                        KeyCell {
+                          id: macCell
+                          anchors.fill: parent
+                          comboText: rowItem.modelData.macKey
+                          cellMode: "mac"
+                          isActiveCol: root.activeMode === "mac"
+                          rowHighlighted: rowMouse.containsMouse || rowItem.rowLive
+                          modsActive: root.modsActive
+                          liveMods: root.liveMods
+                          accent: root.accent
+                          foreground: root.foreground
+                          activeColTint: root.activeColTint
+                          fontFamily: root.fontFamily
+                        }
+                        Rectangle {
+                          anchors.right: parent.right
+                          anchors.top: parent.top
+                          anchors.bottom: parent.bottom
+                          width: 1
+                          color: root.gridLineSoft
+                        }
+                      }
+
+                      // Col 4: Omarchy
+                      Item {
+                        width: root.colOmaWidth
+                        height: parent.height
+                        KeyCell {
+                          id: omaCell
+                          anchors.fill: parent
+                          comboText: rowItem.modelData.omaKey
+                          cellMode: "omarchy"
+                          isActiveCol: root.activeMode === "omarchy"
+                          rowHighlighted: rowMouse.containsMouse || rowItem.rowLive
+                          modsActive: root.modsActive
+                          liveMods: root.liveMods
+                          accent: root.accent
+                          foreground: root.foreground
+                          activeColTint: root.activeColTint
+                          fontFamily: root.fontFamily
                         }
                       }
                     }
 
-                    Text {
-                      id: nameLabel
-                      anchors.left: keyFlow.right
-                      anchors.leftMargin: Style.space(12)
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: root.nameColumnWidth
-                      textFormat: root.filterText.trim() !== "" ? Text.StyledText : Text.PlainText
-                      text: root.filterText.trim() !== ""
-                        ? SheetData.highlightMatches(binding.modelData.name, root.filterText, String(root.accent))
-                        : binding.modelData.name
-                      color: (bindingMouse.containsMouse || binding.rowLive) ? root.accent : root.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      elide: Text.ElideRight
-                      verticalAlignment: Text.AlignVCenter
+                    // 2-column row (Current Mode focused view with concise description)
+                    Row {
+                      visible: root.isSingleModeView
+                      anchors.fill: parent
+
+                      Item {
+                        width: root.colFocusActionWidth
+                        height: parent.height
+
+                        Column {
+                          id: nameCol
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.leftMargin: Style.space(10)
+                          anchors.rightMargin: Style.space(10)
+                          anchors.verticalCenter: parent.verticalCenter
+                          spacing: Style.space(2)
+
+                          Text {
+                            width: parent.width
+                            wrapMode: Text.Wrap
+                            textFormat: root.filterText.trim() !== "" ? Text.StyledText : Text.PlainText
+                            text: root.filterText.trim() !== ""
+                              ? SheetData.highlightMatches(rowItem.modelData.name, root.filterText, String(root.accent))
+                              : rowItem.modelData.name
+                            color: (rowMouse.containsMouse || rowItem.rowLive) ? root.accent : root.foreground
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.body
+                          }
+
+                          Text {
+                            visible: rowItem.showInlineDesc
+                            width: parent.width
+                            wrapMode: Text.Wrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                            text: String(rowItem.modelData.description || "")
+                            color: root.foreground
+                            opacity: 0.52
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.body
+                          }
+                        }
+
+                        Rectangle {
+                          anchors.right: parent.right
+                          anchors.top: parent.top
+                          anchors.bottom: parent.bottom
+                          width: 1
+                          color: root.gridLineSoft
+                        }
+                      }
+
+                      Item {
+                        width: root.colFocusKeyWidth
+                        height: parent.height
+                        KeyCell {
+                          id: focusCell
+                          anchors.fill: parent
+                          comboText: SheetData.modeKeyForRow(rowItem.modelData, root.activeMode)
+                          cellMode: root.activeMode
+                          isActiveCol: true
+                          rowHighlighted: rowMouse.containsMouse || rowItem.rowLive
+                          modsActive: root.modsActive
+                          liveMods: root.liveMods
+                          accent: root.accent
+                          foreground: root.foreground
+                          activeColTint: root.activeColTint
+                          fontFamily: root.fontFamily
+                        }
+                      }
                     }
 
-                    Text {
-                      anchors.left: nameLabel.right
-                      anchors.leftMargin: Style.space(12)
+                    Rectangle {
+                      anchors.left: parent.left
                       anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      textFormat: root.filterText.trim() !== "" ? Text.StyledText : Text.PlainText
-                      text: root.filterText.trim() !== ""
-                        ? SheetData.highlightMatches(binding.modelData.description, root.filterText, String(root.accent))
-                        : binding.modelData.description
-                      color: root.foreground
-                      opacity: 0.5
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      elide: Text.ElideRight
-                      verticalAlignment: Text.AlignVCenter
+                      anchors.bottom: parent.bottom
+                      height: 1
+                      color: root.gridLineSoft
                     }
 
                     MouseArea {
-                      id: bindingMouse
+                      id: rowMouse
                       anchors.fill: parent
                       hoverEnabled: true
                       acceptedButtons: Qt.NoButton
+                      onEntered: root.hoveredItem = rowItem.modelData
+                      onExited: {
+                        if (root.hoveredItem === rowItem.modelData) root.hoveredItem = null
+                      }
                     }
                   }
                 }
               }
             }
+
+            // Collapsible Takeover summary at bottom of table
+            Column {
+              width: tableColumn.width
+              visible: root.takeoverRows.length > 0
+
+              Rectangle {
+                width: parent.width
+                height: root.groupHeaderHeight
+                color: root.groupRowBg
+
+                Text {
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(10)
+                  anchors.verticalCenter: parent.verticalCenter
+                  textFormat: Text.PlainText
+                  text: (root.takeoverExpanded ? "▼ " : "▶ ")
+                    + root.t("接管的 Omarchy 原生快捷键") + "  ·  " + root.takeoverRows.length
+                  color: root.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.weight: Font.Medium
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.takeoverExpanded = !root.takeoverExpanded
+                }
+
+                Rectangle {
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.bottom: parent.bottom
+                  height: 1
+                  color: root.gridLine
+                }
+              }
+
+              Repeater {
+                model: root.takeoverExpanded ? root.takeoverRows : []
+
+                delegate: Item {
+                  id: takeoverItem
+                  required property var modelData
+                  width: tableColumn.width
+                  height: root.minRowHeight
+
+                  Row {
+                    anchors.fill: parent
+                    Item {
+                      width: root.isSingleModeView ? root.colFocusActionWidth : root.colActionWidth
+                      height: parent.height
+                      Text {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: Style.space(10)
+                        anchors.rightMargin: Style.space(10)
+                        anchors.verticalCenter: parent.verticalCenter
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                        text: root.isSingleModeView
+                          ? (takeoverItem.modelData.name + "  ·  " + takeoverItem.modelData.was)
+                          : takeoverItem.modelData.name
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                      }
+                      Rectangle {
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 1
+                        color: root.gridLineSoft
+                      }
+                    }
+                    Item {
+                      width: root.isSingleModeView ? root.colFocusKeyWidth : root.colWinWidth
+                      height: parent.height
+                      KeyCell {
+                        anchors.fill: parent
+                        comboText: takeoverItem.modelData.key
+                        cellMode: root.activeMode
+                        isActiveCol: true
+                        modsActive: root.modsActive
+                        liveMods: root.liveMods
+                        accent: root.accent
+                        foreground: root.foreground
+                        activeColTint: root.activeColTint
+                        fontFamily: root.fontFamily
+                      }
+                      Rectangle {
+                        visible: !root.isSingleModeView
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        width: 1
+                        color: root.gridLineSoft
+                      }
+                    }
+                    Item {
+                      visible: !root.isSingleModeView
+                      width: root.colMacWidth + root.colOmaWidth
+                      height: parent.height
+                      Text {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: Style.space(10)
+                        anchors.rightMargin: Style.space(10)
+                        anchors.verticalCenter: parent.verticalCenter
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                        text: takeoverItem.modelData.was
+                        color: root.foreground
+                        opacity: 0.6
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                      }
+                    }
+                  }
+
+                  Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 1
+                    color: root.gridLineSoft
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Lightweight native scrollbar indicator
+        Item {
+          id: scrollTrack
+          visible: body.contentHeight > body.height
+          anchors.right: parent.right
+          anchors.rightMargin: 2
+          anchors.top: parent.top
+          anchors.topMargin: 3
+          anchors.bottom: parent.bottom
+          anchors.bottomMargin: 3
+          width: Style.space(4)
+
+          readonly property real maxScroll: Math.max(1, body.contentHeight - body.height)
+          readonly property real thumbH: Math.max(Style.space(24), Math.round(height * (body.height / Math.max(1, body.contentHeight))))
+          readonly property real thumbY: Math.round((height - thumbH) * Math.min(1, Math.max(0, body.contentY / maxScroll)))
+
+          Rectangle {
+            id: scrollThumb
+            x: 0
+            y: scrollTrack.thumbY
+            width: parent.width
+            height: scrollTrack.thumbH
+            radius: width / 2
+            color: (scrollMouse.containsMouse || scrollMouse.pressed || body.moving) ? root.accent : root.foreground
+            opacity: (scrollMouse.containsMouse || scrollMouse.pressed || body.moving) ? 0.65 : 0.24
+          }
+
+          MouseArea {
+            id: scrollMouse
+            anchors.fill: parent
+            anchors.leftMargin: -Style.space(4)
+            anchors.rightMargin: -Style.space(2)
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            function jumpTo(mouseY) {
+              const span = Math.max(1, scrollTrack.height - scrollTrack.thumbH)
+              const ratio = Math.min(1, Math.max(0, (mouseY - scrollTrack.thumbH / 2) / span))
+              body.contentY = Math.round(ratio * scrollTrack.maxScroll)
+            }
+            onPressed: function(mouse) { jumpTo(mouse.y) }
+            onPositionChanged: function(mouse) { if (pressed) jumpTo(mouse.y) }
           }
         }
       }
@@ -892,7 +1671,7 @@ Item {
       // -------------------------------------------------- degraded states
       Item {
         id: placeholder
-        anchors.top: takeoverNote.bottom
+        anchors.top: root.showFilterBar ? filterBar.bottom : header.bottom
         anchors.topMargin: root.blockGap
         anchors.left: parent.left
         anchors.leftMargin: card.contentLeftInset
@@ -961,200 +1740,82 @@ Item {
         anchors.rightMargin: card.contentRightInset
         height: root.footerHeight
 
+        readonly property bool showingHoverDetail: root.hoveredItem !== null
+          && String(root.hoveredItem.description || "") !== ""
+
         Text {
           textFormat: Text.PlainText
           anchors.left: parent.left
+          anchors.right: footerRight.left
+          anchors.rightMargin: Style.space(12)
           anchors.verticalCenter: parent.verticalCenter
-          text: root.t("Esc 关闭 · / 搜索 · Tab 切分类 · R 刷新 · G 上手指南 · 按住 Super/Alt/Ctrl/Shift 高亮关联键位")
-          color: root.foreground
-          opacity: 0.42
+          elide: Text.ElideRight
+          text: footer.showingHoverDetail
+            ? (String(root.hoveredItem.name || "") + " — " + String(root.hoveredItem.description || ""))
+            : root.t("Esc 关闭 · / 搜索 · Tab 分类 · V 视图 · T 接管 · R 刷新 · G 指南 · 按住修饰键高亮")
+          color: footer.showingHoverDetail ? root.accent : root.foreground
+          opacity: footer.showingHoverDetail ? 0.9 : 0.48
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
         }
 
         Text {
+          id: footerRight
           textFormat: Text.PlainText
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          text: "OmniPal · " + root.displayMode
+          text: root.currentLang === "en"
+            ? ("OmniPal · " + root.bindingCount + " items")
+            : ("OmniPal · 共 " + root.bindingCount + " 项")
           color: root.foreground
-          opacity: 0.32
+          opacity: 0.45
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
         }
       }
 
       // ------------------------------------------------------- 上手指南
-      // PopupCard 外观：popups 表面 + 2px accent 边框。覆盖在列表之上，Esc / Enter / 知道了 关闭。
-      BorderSurface {
+      OnboardingDialog {
         id: guideCard
         visible: root.guideShown
         z: 10
         anchors.centerIn: parent
-        width: Math.min(parent.width - Style.space(48), Style.space(520))
-        height: guideCol.implicitHeight + Style.spacing.popupPadding * 2
-        radius: root.cornerRadius
-        color: Commons.Color.popups.background
-        borderSpec: Border.localOrSurfaceSpec("popups", "border", Commons.Color.accent, Commons.Color.popups.border, Math.max(1, Style.space(2)))
-        padding: Style.spacing.popupPadding
-
-        MouseArea { anchors.fill: parent; onClicked: {} }
-
-        Column {
-          id: guideCol
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.top: parent.top
-          anchors.margins: Style.spacing.popupPadding
-          spacing: Style.space(12)
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.t("上手指南")
-            color: Commons.Color.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-          }
-
-          Repeater {
-            model: root.guideSteps
-
-            delegate: Row {
-              id: step
-              required property var modelData
-              required property int index
-              width: guideCol.width
-              spacing: Style.space(10)
-
-              Text {
-                id: stepNo
-                textFormat: Text.PlainText
-                text: String(step.index + 1)
-                color: Commons.Color.accent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.subtitle
-              }
-
-              Column {
-                width: step.width - stepNo.width - step.spacing
-                spacing: Style.space(4)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: step.modelData.title
-                  color: Commons.Color.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  font.weight: Font.Medium
-                }
-
-                Text {
-                  width: parent.width
-                  textFormat: Text.PlainText
-                  text: step.modelData.body
-                  color: Commons.Color.muted
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                  wrapMode: Text.Wrap
-                }
-
-                Repeater {
-                  model: step.index === 1 ? root.fixedRows : []
-
-                  delegate: Text {
-                    required property var modelData
-                    textFormat: Text.PlainText
-                    text: modelData.combo + "　" + modelData.name
-                    color: Commons.Color.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                  }
-                }
-
-                Text {
-                  visible: step.index === 1 && root.fixedRows.length === 0
-                  textFormat: Text.PlainText
-                  text: root.currentLang === "en" ? "Currently unavailable, view under 'OmniPal Fixed Shortcuts' category." : "暂时读不到，可以在速查表的「OmniPal 固定入口」分组里查看。"
-                  color: Commons.Color.muted
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.body
-                }
-              }
-            }
-          }
-
-          Item {
-            width: guideCol.width
-            height: guideButtons.implicitHeight
-
-            Text {
-              anchors.left: parent.left
-              anchors.right: guideButtons.left
-              anchors.rightMargin: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: root.currentLang === "en" ? "Press G later, or reopen via Omarchy Menu Setup -> Keybinding Profile -> Onboarding Guide" : "以后按 G，或在 Omarchy 菜单 Setup → 快捷键模式 → 上手指南 重新打开"
-              color: Commons.Color.muted
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              wrapMode: Text.Wrap
-            }
-
-            Row {
-              id: guideButtons
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(6)
-
-              Button {
-                text: root.t("打开设置")
-                bordered: true
-                foreground: Commons.Color.foreground
-                accent: Commons.Color.accent
-                fontFamily: root.fontFamily
-                fontSize: Style.font.body
-                onClicked: root.openSettings()
-              }
-
-              Button {
-                text: root.t("知道了")
-                bordered: true
-                selected: true
-                foreground: Commons.Color.foreground
-                accent: Commons.Color.accent
-                fontFamily: root.fontFamily
-                fontSize: Style.font.body
-                onClicked: root.guideShown = false
-              }
-            }
-          }
-        }
+        currentLang: root.currentLang
+        guideSteps: root.guideSteps
+        fixedRows: root.fixedRows
+        recommendedMode: root.recommendedMode
+        platformPref: root.platformPref
+        stateKnown: root.stateKnown
+        activeMode: root.activeMode
+        switchingMode: root.switchingMode
+        switchError: root.guideError
+        cornerRadius: root.cornerRadius
+        fontFamily: root.fontFamily
+        onModeSelected: function(modeId) { root.selectGuideMode(modeId) }
+        onOpenSettingsRequested: root.openSettings()
+        onDismissed: root.guideShown = false
       }
     }
   }
 
-  // 降级状态文案。只有文案，不含任何键位数据；列表有内容时全部为空串。
+  // 降级状态文案
   readonly property bool filterNoMatches: !root.loading && root.errorKind === ""
-    && root.groups.length === 0 && root.rawRows.length > 0
+    && root.groups.length === 0 && root.hasAnyRows
 
-  readonly property string placeholderTitle: root.loading ? "正在读取…"
-    : root.errorKind === "no-cli" ? "未找到 OmniPal 命令行工具"
-    : root.errorKind === "cli-failed" ? "读取快捷键失败"
-    : root.errorKind === "bad-json" ? "解析 Engine 输出失败"
-    : root.errorKind === "mode-missing" ? "没有这个模式"
+  readonly property string placeholderTitle: root.loading ? root.t("正在读取…")
+    : root.errorKind === "no-cli" ? root.t("未找到 OmniPal 命令行工具")
+    : root.errorKind === "cli-failed" ? root.t("读取快捷键失败")
+    : root.errorKind === "bad-json" ? root.t("解析 Engine 输出失败")
     : root.groups.length > 0 ? ""
-    : root.filterNoMatches ? "没有匹配的条目"
-    : root.requestedMode !== "" ? "模式 " + root.displayMode + " 没有可用定义"
-    : "当前没有生效的快捷键覆盖"
+    : root.filterNoMatches ? root.t("没有匹配的条目")
+    : root.t("当前没有生效的快捷键覆盖")
 
-  readonly property string placeholderBody: root.loading ? "正在向 Engine 读取当前模式。"
+  readonly property string placeholderBody: root.loading ? root.t("正在向 Engine 读取快捷键对照表。")
     : root.errorMessage !== "" ? root.errorMessage
     : root.groups.length > 0 ? ""
-    : root.filterNoMatches ? "换一个搜索词，或点击「全部」分类胶囊重试。"
-    : root.requestedMode !== "" ? "这个模式没有映射任何快捷键。"
-    : "原生模式沿用 Omarchy 默认键位，没有任何覆盖。切换习惯模式后这里会自动列出对应快捷键。"
+    : root.filterNoMatches ? root.t("换一个搜索词，或点击「全部」分类 / 切换全部模式重试。")
+    : root.t("原生模式沿用 Omarchy 默认键位，没有任何覆盖。切换习惯模式后这里会自动列出对应快捷键。")
 
   readonly property string placeholderCommand: root.loading ? ""
-    : root.errorCommand !== "" ? root.errorCommand
-    : (root.requestedMode === "" && root.groups.length === 0 && root.rawRows.length === 0) ? "omni-profile switch windows" : ""
+    : root.errorCommand !== "" ? root.errorCommand : ""
 }

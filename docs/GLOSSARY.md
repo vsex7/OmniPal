@@ -11,10 +11,11 @@
 | window policy | **窗口策略** | Window Policy、窗口布局策略 | 取值：平铺（tiled）/ 滚动（scrolling）/ 浮动（floating）/ 跟随模式（follow-profile，默认） |
 | tiled / scrolling / floating | **平铺** / **滚动** / **浮动** | tile、scroll、float | 全局设为平铺、滚动或浮动时，会覆盖各模式自带的 window_mode |
 | override | **已覆盖** | override、强制 | 全局窗口策略不是「跟随模式」时，在 UI 中标注「已覆盖」 |
-| follow-profile | **跟随模式** | follow-profile（仅作 CLI 参数出现） | 由当前模式决定平铺或浮动 |
-| overview / task view | **概览** | Overview、任务视图 | |
+| follow-profile | **跟随模式** | follow-profile（仅作 CLI 参数出现） | 由当前模式的 `window_mode` 决定平铺、滚动或浮动 |
+| overview / task view | **概览** | Overview、任务视图 | 当前工作区放射轮盘窗口切换器（`omni.overview`） |
 | cheat sheet | **速查表**（快捷键速查表） | Cheat Sheet、速查 | |
-| per-app rules | **应用规则** | | 按应用自动切换模式 |
+| per-app rules | **应用规则** | | 按应用自动切换模式（含 `rules toggle <类名>`） |
+| teardown | **完整卸载清理** | | `restore --teardown` 或守护进程退出时执行：同时解绑固定入口并强制还原工作区布局 |
 
 ## 按键写法
 
