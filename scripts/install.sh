@@ -117,7 +117,7 @@ if command -v omarchy-shell >/dev/null 2>&1; then
 fi
 SHELL_REG_OK=1
 if command -v omarchy >/dev/null 2>&1; then
-    for overlay_id in omni.cheat-sheet omni.overview omni.settings omni.snap-feedback; do
+    for overlay_id in omni.cheat-sheet omni.overview omni.settings omni.snap-feedback omni.cascade-badges; do
         omarchy plugin enable "${overlay_id}" >/dev/null 2>&1 || SHELL_REG_OK=0
     done
     OMARCHY_SHELL_ABSENT_ATTEMPTS=2 omarchy bar put omni.mode-indicator --section right >/dev/null 2>&1 || SHELL_REG_OK=0
@@ -125,7 +125,7 @@ else
     SHELL_REG_OK=0
 fi
 if [ "${SHELL_REG_OK}" -eq 0 ]; then
-    echo "  ℹ️  当前未检测到运行中的 Omarchy Shell，登录后请运行: omarchy-shell -q shell rescanPlugins && for p in omni.cheat-sheet omni.overview omni.settings omni.snap-feedback; do omarchy plugin enable \"\$p\"; done && omarchy bar put omni.mode-indicator --section right"
+    echo "  ℹ️  当前未检测到运行中的 Omarchy Shell，登录后请运行: omarchy-shell -q shell rescanPlugins && for p in omni.cheat-sheet omni.overview omni.settings omni.snap-feedback omni.cascade-badges; do omarchy plugin enable \"\$p\"; done && omarchy bar put omni.mode-indicator --section right"
 fi
 
 # 5. 创建 systemd 用户守护进程（用于在会话退出时自动执行 teardown）

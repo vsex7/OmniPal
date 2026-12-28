@@ -34,6 +34,7 @@ var glyph = {
   rules: "󰘔",
   magnet: "󰌢",
   layout: "󰕰",
+  cascade: "󰓩",
   warning: "󰀦",
   busy: "󰔟",
   pause: "󰏤",

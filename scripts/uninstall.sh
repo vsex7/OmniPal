@@ -76,7 +76,7 @@ fi
 
 # 5. 停用并移除 Quickshell 插件软链接，再通知 Shell 重新扫描
 if command -v omarchy >/dev/null 2>&1; then
-    for p_id in omni.cheat-sheet omni.mode-indicator omni.overview omni.settings omni.snap-feedback; do
+    for p_id in omni.cheat-sheet omni.mode-indicator omni.overview omni.settings omni.snap-feedback omni.cascade-badges; do
         omarchy plugin disable "${p_id}" >/dev/null 2>&1 || true
     done
 fi

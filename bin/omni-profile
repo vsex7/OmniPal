@@ -398,7 +398,10 @@ def cmd_window(engine: OmniPalEngine, args):
         print("❌ 当前引擎未提供 window_action 接口", file=sys.stderr)
         sys.exit(1)
     try:
-        ok = fn(args.action, args.address, getattr(args, "workspace", None))
+        if getattr(args, "no_warp", False):
+            ok = fn(args.action, args.address, getattr(args, "workspace", None), no_warp=True)
+        else:
+            ok = fn(args.action, args.address, getattr(args, "workspace", None))
     except ValueError as e:
         print(f"❌ 窗口操作参数无效: {e}", file=sys.stderr)
         sys.exit(1)
@@ -1123,7 +1126,7 @@ def main():
 
     # snap
     p_snap = subparsers.add_parser("snap", help="触发窗口贴靠分屏或呼出贴靠布局菜单")
-    p_snap.add_argument("zone", help="目标贴靠区域 (如 left, right, five-sixths-left, center)、layouts (呼出选择器) 或 undo (撤回上一窗口大小)")
+    p_snap.add_argument("zone", help="目标贴靠区域 (如 left, right, five-sixths-left, center)、layouts (呼出选择器)、cascade (当前工作区全部窗口梯田排布) 或 undo (撤回上一窗口大小)")
     p_snap.add_argument("address", nargs="?", default=None, help="目标窗口十六进制地址 (如 0x56c7c335e060，默认探测鼠标悬停窗口或活动窗口)")
     p_snap.add_argument("--no-hud", action="store_true", help="静默贴靠，不弹出视觉 HUD 反馈")
     p_snap.set_defaults(func=cmd_snap)
@@ -1133,6 +1136,7 @@ def main():
     p_win.add_argument("action", choices=["focus", "close", "move"], help="窗口操作类型")
     p_win.add_argument("address", help="目标窗口十六进制地址 (如 0x56c7c335e060)")
     p_win.add_argument("workspace", nargs="?", default=None, help="目标工作区 ID（仅 move 需要）")
+    p_win.add_argument("--no-warp", action="store_true", help="聚焦窗口时保持鼠标位置不跳转")
     p_win.set_defaults(func=cmd_window)
 
     # snap-layouts

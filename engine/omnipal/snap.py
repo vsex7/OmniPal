@@ -182,7 +182,7 @@ class SnapMixin:
     def snap(self, zone: str, target_address: Optional[str] = None, no_hud: bool = False) -> bool:
         """Triggers visual snap feedback and dispatches the corresponding window management action."""
         zone = zone.lower().strip()
-        valid_special_zones = {"layouts", "picker", "menu", "restore", "unmax", "undo"}
+        valid_special_zones = {"layouts", "picker", "menu", "restore", "unmax", "undo", "cascade"}
         if zone not in valid_special_zones and zone not in self.snap_zones:
             print(f"Error: Unknown snap zone '{zone}'. Valid zones: {', '.join(sorted(self.snap_zones.keys()))}", file=sys.stderr)
             return False
@@ -261,6 +261,9 @@ class SnapMixin:
                 payload["target_class"] = target_class
             _summon_hud(payload)
             return True
+
+        if zone == "cascade":
+            return self.cascade_workspace(no_hud=no_hud)
 
         find_w_lua = "local w = hl.get_active_window()\n"
         if clean_target_address:
@@ -465,5 +468,9 @@ end"""
             ok = self._eval_lua(lua_dsp)
             if ok and snap_addr and pre_snapshot:
                 self._push_snap_history(snap_addr, pre_snapshot)
+            if ok and self.get_effective_window_mode() == "floating":
+                compact_fn = getattr(self, "_compact_cascade_workspace", None)
+                if callable(compact_fn):
+                    compact_fn(exclude_addr=snap_addr)
             return ok
         return True

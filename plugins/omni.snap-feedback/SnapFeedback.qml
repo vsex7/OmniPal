@@ -170,6 +170,17 @@ Item {
     root.executeSnap("undo")
   }
 
+  function executeCascade() {
+    const cmd = ["env", "PATH=" + root.cliPathEnv, "omni-profile", "snap", "cascade", "--no-hud"]
+    if (typeof Quickshell.execDetached === "function") {
+      Quickshell.execDetached(cmd)
+    } else {
+      dispatchProc.command = cmd
+      dispatchProc.running = true
+    }
+    root.dismiss()
+  }
+
   function executeSnap(targetZone) {
     if (!targetZone) return
     const safePattern = /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/
@@ -324,6 +335,12 @@ Item {
             event.accepted = true
             return
           }
+        }
+
+        if (event.key === Qt.Key_C) {
+          root.executeCascade()
+          event.accepted = true
+          return
         }
 
         const tplCount = root.effectiveTemplates.length
@@ -692,13 +709,16 @@ Item {
           height: Style.space(32)
 
           Row {
+            id: headerLeftRow
             anchors.left: parent.left
             anchors.right: stepBadgeOuter.left
             anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(8)
+            clip: true
 
             Text {
+              id: headerIcon
               anchors.verticalCenter: parent.verticalCenter
               font.family: Style.font.family
               textFormat: Text.PlainText
@@ -708,6 +728,7 @@ Item {
             }
 
             Text {
+              id: headerTitle
               textFormat: Text.PlainText
               text: root.t("贴靠布局")
               font.family: Style.font.family
@@ -717,7 +738,8 @@ Item {
             }
 
             BorderSurface {
-              visible: (root.targetWindowTitle !== "" || root.targetWindowClass !== "" || root.targetWindowAddress !== "")
+              readonly property real maxTitleWidth: Math.max(0, Math.min(Style.space(170), headerLeftRow.width - headerIcon.implicitWidth - headerTitle.implicitWidth - headerLeftRow.spacing * 2 - Style.space(14)))
+              visible: (root.targetWindowTitle !== "" || root.targetWindowClass !== "" || root.targetWindowAddress !== "") && maxTitleWidth >= Style.space(24)
               height: Style.space(18)
               radius: Style.cornerRadius
               color: "transparent"
@@ -738,7 +760,7 @@ Item {
                   color: Util.alpha(Color.foreground, 0.85)
                   elide: Text.ElideRight
                   maximumLineCount: 1
-                  width: Math.min(implicitWidth, Style.space(170))
+                  width: Math.min(implicitWidth, Math.max(0, Math.min(Style.space(170), headerLeftRow.width - headerIcon.implicitWidth - headerTitle.implicitWidth - headerLeftRow.spacing * 2 - Style.space(14))))
                   anchors.verticalCenter: parent.verticalCenter
                 }
               }
@@ -750,6 +772,48 @@ Item {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
+
+            BorderSurface {
+              id: cascadeBtn
+              height: Style.space(20)
+              radius: Style.cornerRadius
+              color: cascadeMouse.containsMouse ? Style.hoverFillFor(root.theme.text, root.snapColor) : Style.normalFillFor(root.theme.text, root.snapColor)
+              borderSpec: Border.controlSpec(cascadeMouse.containsMouse ? "focus" : "normal", root.theme.text, root.snapColor)
+              anchors.verticalCenter: parent.verticalCenter
+              implicitWidth: cascadeRow.implicitWidth + Style.space(10)
+
+              Row {
+                id: cascadeRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: Icons.glyph.cascade
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: root.snapColor
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.t("梯田")
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  color: cascadeMouse.containsMouse ? root.snapColor : root.theme.textStrong
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+
+              MouseArea {
+                id: cascadeMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.executeCascade()
+              }
+            }
 
             BorderSurface {
               id: undoBtn
@@ -1147,6 +1211,9 @@ Item {
               elide: Text.ElideRight
               width: parent.width - footerDot.width - parent.spacing
               text: {
+                if (cascadeMouse.containsMouse) {
+                  return root.t("将当前工作区全部窗口改为梯田排布")
+                }
                 if (root.hoveredZone !== "") {
                   const zInfo = Model.ZONES[root.hoveredZone]
                   const lbl = zInfo ? zInfo.label : root.hoveredZone
@@ -1177,12 +1244,14 @@ Item {
                 ? [
                     { key: "1~6", desc: root.t("模板") },
                     { key: "1~4", desc: root.t("贴靠") },
+                    { key: "C", desc: root.t("梯田") },
                     { key: "U", desc: root.t("撤回") },
                     { key: "Esc", desc: root.t("退出") }
                   ]
                 : [
                     { key: "1~6", desc: root.t("模板") },
                     { key: "1~4", desc: root.t("贴靠") },
+                    { key: "C", desc: root.t("梯田") },
                     { key: "Esc", desc: root.t("退出") }
                   ]
 

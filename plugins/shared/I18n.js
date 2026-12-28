@@ -122,6 +122,8 @@ var TRANSLATIONS = {
   "1~6 模板": "1~6 Templates",
   "模板": "Templates",
   "贴靠": "Snap",
+  "梯田": "Cascade",
+  "将当前工作区全部窗口改为梯田排布": "Arrange all windows in this workspace into cascade",
   "撤回": "Undo",
   "已撤回上一窗口大小": "Restored previous size",
   "退出": "Exit",

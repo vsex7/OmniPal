@@ -157,7 +157,8 @@ class TestOmniPal(BaseOmniTestCase):
             "omni.cheat-sheet",
             "omni.settings",
             "omni.snap-feedback",
-            "omni.overview"
+            "omni.overview",
+            "omni.cascade-badges",
         ]
         plugins_dir = PROJECT_ROOT / "plugins"
         for p_name in expected_plugins:
@@ -171,6 +172,133 @@ class TestOmniPal(BaseOmniTestCase):
             self.assertEqual(data.get("id"), p_name)
             for ep_type, ep_file in data.get("entryPoints", {}).items():
                 self.assertTrue((p_path / ep_file).exists(), f"Entry point {ep_file} not found in {p_name}")
+
+    def test_cascade_badges_model_and_qml_safety(self):
+        """Executes omni.cascade-badges/Model.js in Node.js and checks QML safety contracts."""
+        plugin_dir = PROJECT_ROOT / "plugins" / "omni.cascade-badges"
+        model_file = plugin_dir / "Model.js"
+        svc_qml = (plugin_dir / "CascadeBadges.qml").read_text(encoding="utf-8")
+        badge_qml = (plugin_dir / "BadgeWindow.qml").read_text(encoding="utf-8")
+
+        self.assertIn("WlrLayer.Bottom", badge_qml)
+        self.assertIn("Text.PlainText", badge_qml)
+        self.assertIn("badgeSize: 42", badge_qml)
+        self.assertIn("width: 28", badge_qml)
+        self.assertIn("height: 28", badge_qml)
+        self.assertNotIn("Style.font.xs", badge_qml)
+        self.assertIn("omni-profile", svc_qml)
+        self.assertIn("--no-warp", svc_qml)
+        self.assertNotIn("hyprctl", svc_qml)
+        self.assertNotIn("Hyprland.dispatch", svc_qml)
+
+        js_code = f"""
+        const fs = require('fs');
+        const vm = require('vm');
+        const content = fs.readFileSync('{model_file}', 'utf-8').replace('.pragma library', '');
+        const ctx = {{}};
+        vm.createContext(ctx);
+        vm.runInContext(content, ctx);
+
+        if (ctx.normalizeWindowAddress('address:0xAbC123') !== '0xAbC123') throw new Error('addr norm');
+        if (ctx.normalizeWindowAddress('bad;rm -rf') !== '') throw new Error('bad addr');
+        const cands = ctx.iconCandidates('', 'antigravity-app');
+        if (cands[0] !== 'antigravity-app' || !cands.includes('antigravity')) throw new Error('cands: ' + JSON.stringify(cands));
+
+        const mon = {{ x: 0, y: 0, width: 2560, height: 1440, reservedLeft: 0, reservedTop: 26, reservedRight: 0, reservedBottom: 0 }};
+        const clients = [
+          {{ address: '0x1', cls: 'google-chrome', title: 'Chrome', workspaceId: 1, at: [393, 143], size: [1582, 989], floating: true, focusHistoryID: 3 }},
+          {{ address: '0x2', cls: 'chatgpt', title: 'ChatGPT', workspaceId: 1, at: [441, 191], size: [1582, 989], floating: true, focusHistoryID: 2 }},
+          {{ address: '0x3', cls: 'command-code', title: 'Code', workspaceId: 1, at: [489, 239], size: [1582, 989], floating: true, focusHistoryID: 1 }},
+          {{ address: '0x4', cls: 'antigravity-app', title: 'AGY', workspaceId: 1, at: [537, 287], size: [1582, 989], floating: true, focusHistoryID: 0 }},
+          {{ address: '0x5', cls: 'polkit-gnome', title: 'Auth', workspaceId: 1, at: [600, 300], size: [400, 260], floating: true, focusHistoryID: 4 }},
+          {{ address: '0x6', cls: 'tiny', title: 'Tiny', workspaceId: 1, at: [600, 300], size: [100, 80], floating: true, focusHistoryID: 5 }},
+          {{ address: '0x7', cls: 'edge-win', title: 'Edge', workspaceId: 1, at: [960, 200], size: [1590, 800], floating: true, focusHistoryID: 6 }},
+          {{ address: '0x8', cls: 'tiled-win', title: 'Tiled', workspaceId: 1, at: [0, 26], size: [1200, 1400], floating: false, focusHistoryID: 7 }},
+        ];
+        const badges = ctx.computeBadges(clients, mon, 1);
+        if (badges.length !== 4) throw new Error('expected 4 badges, got ' + badges.length);
+        const byAddr = Object.fromEntries(badges.map(b => [b.address, b]));
+        if (byAddr['0x1'].x !== 1983 || byAddr['0x1'].y !== 145) throw new Error('0x1 pos: ' + JSON.stringify(byAddr['0x1']));
+        if (byAddr['0x4'].x !== 2127 || byAddr['0x4'].y !== 289 || !byAddr['0x4'].focused) throw new Error('0x4 pos: ' + JSON.stringify(byAddr['0x4']));
+
+        const fsRes = ctx.computeBadges(clients.concat([{{ address: '0x9', cls: 'mpv', workspaceId: 1, at: [0, 0], size: [2560, 1440], floating: true, fullscreen: 2 }}]), mon, 1);
+        if (fsRes.length !== 0) throw new Error('fullscreen should hide badges');
+
+        const samePos = [
+          {{ address: '0xa', cls: 'a', workspaceId: 1, at: [400, 200], size: [800, 600], floating: true, focusHistoryID: 0 }},
+          {{ address: '0xb', cls: 'b', workspaceId: 1, at: [400, 200], size: [800, 600], floating: true, focusHistoryID: 1 }},
+        ];
+        const nudged = ctx.computeBadges(samePos, mon, 1);
+        if (nudged.length !== 2 || nudged[0].y === nudged[1].y) throw new Error('collision nudge failed: ' + JSON.stringify(nudged));
+        """
+        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"Node execution error: {res.stderr}")
+
+    def test_window_action_focus_raises_floating_window(self):
+        """window_action('focus', ...) focuses and raises floating windows to top, with fallback."""
+        from unittest.mock import patch
+        e = self.engine
+        dispatches = []
+        evals = []
+
+        def fake_dispatch(lua_cmd, legacy_args):
+            dispatches.append((lua_cmd, legacy_args))
+            return True
+
+        def fake_eval(lua_code):
+            evals.append(lua_code)
+            return True
+
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0"))
+
+        self.assertEqual(len(dispatches), 1)
+        self.assertEqual(dispatches[0][0], 'hl.dsp.focus({ window = "address:0x55ca01e262a0" })')
+        self.assertEqual(dispatches[0][1], ["focuswindow", "address:0x55ca01e262a0"])
+        self.assertEqual(len(evals), 1)
+        self.assertIn('hl.get_window("address:0x55ca01e262a0")', evals[0])
+        self.assertIn("w.floating", evals[0])
+        self.assertIn('alter_zorder({ mode = "top", window = w })', evals[0])
+
+        # Fallback to _hypr_dispatch alter_zorder when _eval_lua returns False
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", return_value=False):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0"))
+        self.assertEqual(len(dispatches), 2)
+        self.assertIn('alter_zorder({ mode = "top", window = "address:0x55ca01e262a0" })', dispatches[1][0])
+        self.assertEqual(dispatches[1][1], ["alterzorder", "top,address:0x55ca01e262a0"])
+
+        # When focus itself fails, do not raise
+        evals.clear()
+        with patch.object(e, "_hypr_dispatch", return_value=False), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertFalse(e.window_action("focus", "0x55ca01e262a0"))
+        self.assertEqual(evals, [])
+
+        # no_warp=True uses atomic _eval_lua with cursor.no_warps guard and restore
+        evals.clear()
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", side_effect=fake_eval):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0", no_warp=True))
+        self.assertEqual(dispatches, [])
+        self.assertEqual(len(evals), 1)
+        self.assertIn('hl.get_config("cursor.no_warps")', evals[0])
+        self.assertIn("no_warps = true", evals[0])
+        self.assertIn("pcall(function()", evals[0])
+        self.assertIn("hl.dsp.focus", evals[0])
+        self.assertIn("alter_zorder", evals[0])
+        self.assertIn("no_warps = prev", evals[0])
+
+        # Fallback to _hypr_dispatch when _eval_lua fails in no_warp mode
+        dispatches.clear()
+        with patch.object(e, "_hypr_dispatch", side_effect=fake_dispatch), \
+             patch.object(e, "_eval_lua", return_value=False):
+            self.assertTrue(e.window_action("focus", "0x55ca01e262a0", no_warp=True))
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(dispatches[0][1], ["focuswindow", "address:0x55ca01e262a0"])
 
     def test_hard_stop_compliance(self):
         """Ensures that engine runtime state files are strictly confined to tmpfs (/run/user/)."""
@@ -3737,6 +3865,17 @@ class TestFloatingSizePresets(BaseOmniTestCase):
             self.assertEqual(e.get_state().get("floating_size"), "golden")
             self.assertEqual(e.get_persisted_floating_size(), "golden")
             self.assertTrue(any("w = 0.618, h = 0.7" in c for c in lua_calls))
+
+            from engine.omnipal.window_ops import FLOATING_CASCADE_CYCLE, FLOATING_CASCADE_STEP_PX
+            self.assertEqual(FLOATING_CASCADE_STEP_PX, 48)
+            self.assertEqual(FLOATING_CASCADE_CYCLE, 5)
+            cascade_lua = e._build_floating_size_lua("golden", ws_id="1", resize_existing=True)
+            self.assertIn("(step % 5) * 48 - 96", cascade_lua)
+            self.assertNotIn("* 24 - 48", cascade_lua)
+            self.assertIn("max_x", cascade_lua)
+            self.assertIn("max_y", cascade_lua)
+            self.assertIn("R.omnipal_float_place = place_preset", cascade_lua)
+            self.assertIn("local fn = R.omnipal_float_place;", cascade_lua)
 
             self.assertTrue(e.set_floating_size("silver", source="test"))
             self.assertEqual(e.get_floating_size(), "silver")

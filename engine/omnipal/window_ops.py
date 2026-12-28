@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -46,6 +47,16 @@ def _validated_workspace_layout(value: Any) -> str:
 
 
 _OMNIPAL_LAYOUT_MARKER = "-- omnipal-managed\n"
+FLOATING_CASCADE_STEP_PX = 48
+FLOATING_CASCADE_CYCLE = 5
+
+
+def _is_cascade_skip_class(cls_name: Any) -> bool:
+    """Matches Lua skip_win rules so cascade skips own-size apps and dialogs."""
+    cls = str(cls_name or "").lower()
+    if any(cls == p or cls.startswith(p) for p in OWN_SIZE_CLASSES):
+        return True
+    return any(k in cls for k in DIALOG_KEYWORDS)
 
 
 def _omnipal_workspace_template(ws_id: Any, layout: str) -> str:
@@ -804,6 +815,9 @@ class WindowOpsMixin(SnapMixin):
         dlg_list = ", ".join(lua_str(k) for k in DIALOG_KEYWORDS)
         ws_lit = lua_str(str(ws_id).strip()) if _is_valid_workspace_id(ws_id) else "nil"
         do_resize = "true" if resize_existing else "false"
+        step_px = FLOATING_CASCADE_STEP_PX
+        cycle = FLOATING_CASCADE_CYCLE
+        center_shift = (cycle // 2) * step_px
         if preset == "native":
             spec_lua = "R.omnipal_float_size = nil"
         else:
@@ -842,10 +856,15 @@ class WindowOpsMixin(SnapMixin):
             "  local wa = 'address:' .. tostring(win.address); "
             "  hl.dispatch(hl.dsp.window.resize({ x = gw, y = gh, relative = false, window = wa })); "
             "  hl.dispatch(hl.dsp.window.center({ window = wa })); "
-            "  local off = (step % 5) * 24 - 48; "
-            "  hl.dispatch(hl.dsp.window.move({ x = off, y = off, relative = true, window = wa })); "
+            f"  local off = (step % {cycle}) * {step_px} - {center_shift}; "
+            "  local max_x = math.max(0, math.floor((mw - gw) / 2) - 8); "
+            "  local max_y = math.max(0, math.floor((mh - gh) / 2) - 8); "
+            "  local ox = math.max(-max_x, math.min(max_x, off)); "
+            "  local oy = math.max(-max_y, math.min(max_y, off)); "
+            "  hl.dispatch(hl.dsp.window.move({ x = ox, y = oy, relative = true, window = wa })); "
             "  return true "
             "end; "
+            "R.omnipal_float_place = place_preset; "
             "if not R.omnipal_float_size_hooked and type(hl) == 'table' and type(hl.on) == 'function' then "
             "  R.omnipal_float_size_hooked = true; R.omnipal_float_cascade = 0; "
             "  hl.on('window.open', function(win) "
@@ -864,8 +883,9 @@ class WindowOpsMixin(SnapMixin):
             "          for _, tg in ipairs(fresh.tags or {}) do "
             "            if tg == 'omarchy-mode-floated' or tg == 'omarchy-mode-opened' or tg == 'omarchy-mode-opened*' then has_tag = true; break end "
             "          end; "
-            "          if has_tag and place_preset(fresh, cur_cfg, R.omnipal_float_cascade or 0) then "
-            "            R.omnipal_float_cascade = ((R.omnipal_float_cascade or 0) + 1) % 5 "
+            "          local fn = R.omnipal_float_place; "
+            "          if has_tag and type(fn) == 'function' and fn(fresh, cur_cfg, R.omnipal_float_cascade or 0) then "
+            f"            R.omnipal_float_cascade = ((R.omnipal_float_cascade or 0) + 1) % {cycle} "
             "          end "
             "        end "
             "      end, { type = 'oneshot', timeout = 1 }) "
@@ -876,7 +896,7 @@ class WindowOpsMixin(SnapMixin):
             f"  local cfg = R.omnipal_float_size or {{ w = {spec['w']}, h = {spec['h']}, cap_w = {spec['cap_w']}, cap_h = {spec['cap_h']}, min_w = {spec['min_w']}, min_h = {spec['min_h']} }}; "
             "  local step = 0; "
             f"  for _, w in ipairs(hl.get_workspace_windows({ws_lit})) do "
-            "    if place_preset(w, cfg, step) then step = (step + 1) % 5 end "
+            f"    if place_preset(w, cfg, step) then step = (step + 1) % {cycle} end "
             "  end "
             "end"
         )
@@ -928,6 +948,279 @@ class WindowOpsMixin(SnapMixin):
                 )
             return True
 
+    def _build_cascade_workspace_lua(self, preset: str, ws_id: str) -> str:
+        """Builds Lua to unmaximize, float, and cascade all eligible windows on ws_id."""
+        spec = FLOATING_SIZE_PRESETS.get(preset, FLOATING_SIZE_PRESETS["native"])
+        own_list = ", ".join(lua_str(c) for c in OWN_SIZE_CLASSES)
+        dlg_list = ", ".join(lua_str(k) for k in DIALOG_KEYWORDS)
+        ws_lit = lua_str(str(ws_id).strip())
+        step_px = FLOATING_CASCADE_STEP_PX
+        cycle = FLOATING_CASCADE_CYCLE
+        center_shift = (cycle // 2) * step_px
+        return (
+            "if type(hl) ~= 'table' or type(hl.get_workspace_windows) ~= 'function' then return end; "
+            f"local cfg = {{ w = {spec['w']}, h = {spec['h']}, cap_w = {spec['cap_w']}, cap_h = {spec['cap_h']}, min_w = {spec['min_w']}, min_h = {spec['min_h']} }}; "
+            f"local own_cls = {{ {own_list} }}; "
+            f"local dlg_kw = {{ {dlg_list} }}; "
+            "local function skip_win(w) "
+            "  local cls = string.lower(tostring(w.class or '')); "
+            "  for _, p in ipairs(own_cls) do if cls == p or cls:sub(1, #p) == p then return true end end; "
+            "  for _, k in ipairs(dlg_kw) do if cls:find(k, 1, true) then return true end end; "
+            "  return false "
+            "end; "
+            "local active = (type(hl.get_active_window) == 'function') and hl.get_active_window() or nil; "
+            "local active_addr = active and active.address or nil; "
+            "local ordered = {}; local active_win = nil; "
+            f"for _, w in ipairs(hl.get_workspace_windows({ws_lit})) do "
+            "  local is_full = (w and (w.fullscreen == 2 or w.fullscreen == true)); "
+            "  if w and not w.pinned and not is_full and not skip_win(w) then "
+            "    if active_addr and w.address == active_addr then active_win = w "
+            "    else table.insert(ordered, w) end "
+            "  end "
+            "end; "
+            "if active_win then table.insert(ordered, active_win) end; "
+            "local step = 0; "
+            "for _, win in ipairs(ordered) do "
+            "  local wa = 'address:' .. tostring(win.address); "
+            "  if win.fullscreen == 1 then hl.dispatch(hl.dsp.window.fullscreen({ mode = 'maximized', action = 'unset', window = wa })) end; "
+            "  if not win.floating then hl.dispatch(hl.dsp.window.float({ action = 'on', window = wa })) end; "
+            "  local m = win.monitor or (type(hl.get_active_monitor) == 'function' and hl.get_active_monitor()); "
+            "  if m and m.width and m.height then "
+            "    local sc = (m.scale and m.scale > 0) and m.scale or 1; "
+            "    local mw = math.floor(m.width / sc); local mh = math.floor(m.height / sc); "
+            "    if (m.transform or 0) % 2 == 1 then mw, mh = mh, mw end; "
+            "    local r = m.reserved or {}; "
+            "    mw = mw - (r.left or 0) - (r.right or 0); mh = mh - (r.top or 0) - (r.bottom or 0); "
+            "    local gw = math.floor(mw * cfg.w); local gh = math.floor(mh * cfg.h); "
+            "    if cfg.cap_w > 0 and gw > cfg.cap_w then gw = cfg.cap_w end; "
+            "    if cfg.cap_h > 0 and gh > cfg.cap_h then gh = cfg.cap_h end; "
+            "    if cfg.min_w > 0 and gw < cfg.min_w and mw >= cfg.min_w then gw = cfg.min_w end; "
+            "    if cfg.min_h > 0 and gh < cfg.min_h and mh >= cfg.min_h then gh = cfg.min_h end; "
+            "    if gw > mw - 40 then gw = math.max(320, mw - 40) end; "
+            "    if gh > mh - 40 then gh = math.max(240, mh - 40) end; "
+            "    hl.dispatch(hl.dsp.window.resize({ x = gw, y = gh, relative = false, window = wa })); "
+            "    hl.dispatch(hl.dsp.window.center({ window = wa })); "
+            f"    local off = (step % {cycle}) * {step_px} - {center_shift}; "
+            "    local max_x = math.max(0, math.floor((mw - gw) / 2) - 8); "
+            "    local max_y = math.max(0, math.floor((mh - gh) / 2) - 8); "
+            "    local ox = math.max(-max_x, math.min(max_x, off)); "
+            "    local oy = math.max(-max_y, math.min(max_y, off)); "
+            "    hl.dispatch(hl.dsp.window.move({ x = ox, y = oy, relative = true, window = wa })); "
+            "    hl.dispatch(hl.dsp.window.alter_zorder({ mode = 'top', window = wa })); "
+            f"    step = (step + 1) % {cycle} "
+            "  end "
+            "end; "
+            "debug.getregistry().omnipal_float_cascade = step"
+        )
+
+    def cascade_workspace(self, no_hud: bool = False) -> bool:
+        """Switches active workspace to floating mode (if needed) and cascades all eligible windows."""
+        ws_info = self.get_active_workspace_info()
+        ws_id = str(ws_info.get("id", "")).strip() if isinstance(ws_info, dict) else ""
+        if not _is_valid_workspace_id(ws_id):
+            print("Error: No active regular workspace for cascade layout", file=sys.stderr)
+            return False
+
+        target_ws_int = int(ws_id)
+        pre_snapshots: List[Tuple[str, Dict[str, Any]]] = []
+        now = time.time()
+        for w in self.get_windows():
+            if not isinstance(w, dict):
+                continue
+            ws_obj = w.get("workspace")
+            if not isinstance(ws_obj, dict) or ws_obj.get("id") != target_ws_int:
+                continue
+            if w.get("mapped", True) is False or w.get("hidden", False) or w.get("pinned", False):
+                continue
+            fs_raw = w.get("fullscreen", 0)
+            if fs_raw is True:
+                fs_norm = 2
+            elif fs_raw is False or fs_raw is None:
+                fs_norm = 0
+            elif isinstance(fs_raw, int) and fs_raw in (0, 1, 2):
+                fs_norm = fs_raw
+            else:
+                fs_norm = 1 if fs_raw else 0
+            if fs_norm == 2:
+                continue
+            if _is_cascade_skip_class(w.get("class")):
+                continue
+            addr = hypr_ipc.normalize_window_address(w.get("address", ""), allow_prefix=False)
+            at = w.get("at")
+            size = w.get("size")
+            if (
+                not addr
+                or not isinstance(at, (list, tuple)) or len(at) < 2
+                or not isinstance(size, (list, tuple)) or len(size) < 2
+            ):
+                continue
+            try:
+                x, y = int(at[0]), int(at[1])
+                w_px, h_px = int(size[0]), int(size[1])
+            except (TypeError, ValueError):
+                continue
+            if w_px <= 0 or h_px <= 0:
+                continue
+            pre_snapshots.append((
+                addr,
+                {
+                    "x": x,
+                    "y": y,
+                    "w": w_px,
+                    "h": h_px,
+                    "floating": bool(w.get("floating", False)),
+                    "fullscreen": fs_norm,
+                    "ts": now,
+                },
+            ))
+
+        if self.get_effective_window_mode() != "floating":
+            if not self.set_window_policy("floating", source="snap:cascade"):
+                return False
+
+        fsize = self.get_floating_size()
+        if not self._eval_lua(self._build_cascade_workspace_lua(fsize, ws_id)):
+            return False
+
+        for addr, snapshot in pre_snapshots:
+            self._push_snap_history(addr, snapshot)
+
+        self._ensure_run_dir()
+        atomic_write_json(paths.SNAP_FILE, {
+            "zone": "cascade",
+            "interactive": False,
+            "workspace": target_ws_int,
+            "count": len(pre_snapshots),
+            "floating_size": fsize,
+            "timestamp": time.time(),
+        })
+        return True
+
+    def _build_compact_cascade_lua(
+        self,
+        preset: str,
+        ws_id: Optional[str] = None,
+        exclude_addr: Optional[str] = None,
+    ) -> str:
+        """Builds Lua to compact remaining cascaded windows upward without resizing or stealing focus."""
+        spec = FLOATING_SIZE_PRESETS.get(preset, FLOATING_SIZE_PRESETS["native"])
+        own_list = ", ".join(lua_str(c) for c in OWN_SIZE_CLASSES)
+        dlg_list = ", ".join(lua_str(k) for k in DIALOG_KEYWORDS)
+        ws_lit = lua_str(str(ws_id).strip()) if _is_valid_workspace_id(ws_id) else "nil"
+        excl_norm = hypr_ipc.normalize_window_address(exclude_addr or "", allow_prefix=False) or ""
+        excl_lit = lua_str(excl_norm)
+        step_px = FLOATING_CASCADE_STEP_PX
+        cycle = FLOATING_CASCADE_CYCLE
+        center_shift = (cycle // 2) * step_px
+        return (
+            "if type(hl) ~= 'table' or type(hl.get_workspace_windows) ~= 'function' then return end; "
+            f"local ws_id = {ws_lit}; "
+            f"local excl = {excl_lit}; "
+            "if not ws_id and excl ~= '' and type(hl.get_window) == 'function' then "
+            "  local ew = hl.get_window('address:' .. excl); "
+            "  if ew and ew.workspace and ew.workspace.id then ws_id = tostring(ew.workspace.id) end "
+            "end; "
+            "if not ws_id and type(hl.get_active_workspace) == 'function' then "
+            "  local aw = hl.get_active_workspace(); "
+            "  if aw and aw.id then ws_id = tostring(aw.id) end "
+            "end; "
+            "if not ws_id or tonumber(ws_id) == nil or tonumber(ws_id) < 1 then return end; "
+            f"local cfg = {{ w = {spec['w']}, h = {spec['h']}, cap_w = {spec['cap_w']}, cap_h = {spec['cap_h']}, min_w = {spec['min_w']}, min_h = {spec['min_h']} }}; "
+            f"local own_cls = {{ {own_list} }}; "
+            f"local dlg_kw = {{ {dlg_list} }}; "
+            "local function skip_win(w) "
+            "  local cls = string.lower(tostring(w.class or '')); "
+            "  for _, p in ipairs(own_cls) do if cls == p or cls:sub(1, #p) == p then return true end end; "
+            "  for _, k in ipairs(dlg_kw) do if cls:find(k, 1, true) then return true end end; "
+            "  return false "
+            "end; "
+            "local function compute_grid(m) "
+            "  local sc = (m.scale and m.scale > 0) and m.scale or 1; "
+            "  local full_w = math.floor(m.width / sc); local full_h = math.floor(m.height / sc); "
+            "  if (m.transform or 0) % 2 == 1 then full_w, full_h = full_h, full_w end; "
+            "  local r = m.reserved or {}; "
+            "  local rx = (m.x or 0) + (r.left or 0); local ry = (m.y or 0) + (r.top or 0); "
+            "  local mw = full_w - (r.left or 0) - (r.right or 0); local mh = full_h - (r.top or 0) - (r.bottom or 0); "
+            "  local gw = math.floor(mw * cfg.w); local gh = math.floor(mh * cfg.h); "
+            "  if cfg.cap_w > 0 and gw > cfg.cap_w then gw = cfg.cap_w end; "
+            "  if cfg.cap_h > 0 and gh > cfg.cap_h then gh = cfg.cap_h end; "
+            "  if cfg.min_w > 0 and gw < cfg.min_w and mw >= cfg.min_w then gw = cfg.min_w end; "
+            "  if cfg.min_h > 0 and gh < cfg.min_h and mh >= cfg.min_h then gh = cfg.min_h end; "
+            "  if gw > mw - 40 then gw = math.max(320, mw - 40) end; "
+            "  if gh > mh - 40 then gh = math.max(240, mh - 40) end; "
+            "  local cx = rx + math.floor((mw - gw) / 2); local cy = ry + math.floor((mh - gh) / 2); "
+            "  local max_x = math.max(0, math.floor((mw - gw) / 2) - 8); "
+            "  local max_y = math.max(0, math.floor((mh - gh) / 2) - 8); "
+            "  local function slot_offset(k) "
+            f"    local off = (k % {cycle}) * {step_px} - {center_shift}; "
+            "    return math.max(-max_x, math.min(max_x, off)), math.max(-max_y, math.min(max_y, off)) "
+            "  end; "
+            "  return { gw = gw, gh = gh, cx = cx, cy = cy, slot_offset = slot_offset } "
+            "end; "
+            "local groups = {}; local group_order = {}; "
+            "for _, win in ipairs(hl.get_workspace_windows(ws_id)) do "
+            "  local addr = tostring(win and win.address or ''); "
+            "  if win and (excl == '' or addr ~= excl) and win.floating and (win.fullscreen or 0) == 0 and not win.pinned and not skip_win(win) and win.at and win.size then "
+            "    local m = win.monitor or (type(hl.get_active_monitor) == 'function' and hl.get_active_monitor()); "
+            "    if m and m.width and m.height then "
+            "      local g = compute_grid(m); "
+            "      if math.abs((win.size.x or 0) - g.gw) <= 8 and math.abs((win.size.y or 0) - g.gh) <= 8 then "
+            "        local best_k = nil; local best_score = nil; local best_ox = 0; local best_oy = 0; "
+            f"        for k = 0, {cycle - 1} do "
+            "          local ox, oy = g.slot_offset(k); "
+            "          local dx = math.abs((win.at.x or 0) - (g.cx + ox)); "
+            "          local dy = math.abs((win.at.y or 0) - (g.cy + oy)); "
+            "          if dx <= 12 and dy <= 36 then "
+            "            local score = dx * 4 + dy; "
+            "            if best_score == nil or score < best_score then "
+            "              best_k = k; best_score = score; best_ox = ox; best_oy = oy "
+            "            end "
+            "          end "
+            "        end; "
+            "        if best_k ~= nil then "
+            "          local mon_key = tostring(m.id or m.name or 'default'); "
+            "          if not groups[mon_key] then groups[mon_key] = { grid = g, items = {} }; table.insert(group_order, mon_key) end; "
+            "          table.insert(groups[mon_key].items, { slot = best_k, ox = best_ox, oy = best_oy, ax = win.at.x or 0, ay = win.at.y or 0, addr = addr }) "
+            "        end "
+            "      end "
+            "    end "
+            "  end "
+            "end; "
+            "local next_step = 0; "
+            "for _, mon_key in ipairs(group_order) do "
+            "  local grp = groups[mon_key]; "
+            "  local items = grp.items; "
+            "  table.sort(items, function(a, b) "
+            "    if a.slot ~= b.slot then return a.slot < b.slot end; "
+            "    if a.ay ~= b.ay then return a.ay < b.ay end; "
+            "    if a.ax ~= b.ax then return a.ax < b.ax end; "
+            "    return a.addr < b.addr "
+            "  end); "
+            "  for idx = 1, #items do "
+            "    local item = items[idx]; "
+            f"    local new_slot = (idx - 1) % {cycle}; "
+            "    local new_ox, new_oy = grp.grid.slot_offset(new_slot); "
+            "    local mx = new_ox - item.ox; local my = new_oy - item.oy; "
+            "    if mx ~= 0 or my ~= 0 then "
+            "      hl.dispatch(hl.dsp.window.move({ x = mx, y = my, relative = true, window = 'address:' .. item.addr })) "
+            "    end "
+            "  end; "
+            f"  next_step = (#items) % {cycle} "
+            "end; "
+            "debug.getregistry().omnipal_float_cascade = next_step"
+        )
+
+    def _compact_cascade_workspace(
+        self,
+        ws_id: Optional[str] = None,
+        exclude_addr: Optional[str] = None,
+    ) -> bool:
+        """Compacts remaining cascaded windows upward after one window is snapped out."""
+        fsize = self.get_floating_size()
+        return self._eval_lua(
+            self._build_compact_cascade_lua(fsize, ws_id=ws_id, exclude_addr=exclude_addr)
+        )
+
     def get_windows(self) -> List[Dict[str, Any]]:
         """Queries all clients/windows from Hyprland via `hyprctl clients -j` safely."""
         return hypr_ipc.query_clients(timeout=0.5)
@@ -970,7 +1263,13 @@ class WindowOpsMixin(SnapMixin):
         """Dispatches a command via Lua API (hl.dsp.*) first, falling back to legacy hyprctl dispatch."""
         return hypr_ipc.hypr_dispatch(lua_cmd, legacy_args, timeout=0.5)
 
-    def window_action(self, action: str, address: str, workspace: Optional[str] = None) -> bool:
+    def window_action(
+        self,
+        action: str,
+        address: str,
+        workspace: Optional[str] = None,
+        no_warp: bool = False,
+    ) -> bool:
         """Executes focus/close/move on a validated window address via _hypr_dispatch."""
         act = str(action or "").strip().lower()
         if act not in ("focus", "close", "move"):
@@ -983,10 +1282,39 @@ class WindowOpsMixin(SnapMixin):
         win_arg = f"address:{clean_addr}"
         lua_win = lua_str(win_arg)
         if act == "focus":
-            return self._hypr_dispatch(
+            if no_warp:
+                no_warp_lua = (
+                    'local prev = hl.get_config("cursor.no_warps"); '
+                    'if prev ~= nil then hl.config({ cursor = { no_warps = true } }) end; '
+                    'local ok, err = pcall(function() '
+                    f'  hl.dispatch(hl.dsp.focus({{ window = {lua_win} }})); '
+                    f'  local w = hl.get_window({lua_win}); '
+                    '  if w and w.floating then '
+                    '    hl.dispatch(hl.dsp.window.alter_zorder({ mode = "top", window = w })) '
+                    '  end '
+                    'end); '
+                    'if prev ~= nil then hl.config({ cursor = { no_warps = prev } }) end; '
+                    'if not ok then error(err) end'
+                )
+                if self._eval_lua(no_warp_lua):
+                    return True
+            ok = self._hypr_dispatch(
                 f"hl.dsp.focus({{ window = {lua_win} }})",
                 ["focuswindow", win_arg],
             )
+            if ok:
+                raise_lua = (
+                    f"local w = hl.get_window({lua_win}); "
+                    "if w and w.floating then "
+                    "  hl.dispatch(hl.dsp.window.alter_zorder({ mode = \"top\", window = w })) "
+                    "end"
+                )
+                if not self._eval_lua(raise_lua):
+                    self._hypr_dispatch(
+                        f"hl.dsp.window.alter_zorder({{ mode = \"top\", window = {lua_win} }})",
+                        ["alterzorder", f"top,{win_arg}"],
+                    )
+            return ok
         if act == "close":
             return self._hypr_dispatch(
                 f"hl.dsp.window.close({{ window = {lua_win} }})",
